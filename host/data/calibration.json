@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "gates": {
+    "0": {
+      "l_eff_um": 12345,
+      "tau_offset_ns": 50
+    },
+    "1": {
+      "l_eff_um": 10000,
+      "tau_offset_ns": 0
+    }
+  },
+  "last_updated": "2026-06-03T08:09:54"
+}

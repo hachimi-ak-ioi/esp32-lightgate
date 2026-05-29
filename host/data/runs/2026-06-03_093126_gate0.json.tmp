@@ -1,0 +1,14 @@
+{
+  "timestamp": "2026-06-03_093126",
+  "gate": 0,
+  "data_points": [],
+  "result": {
+    "l_eff_um": 10000.0,
+    "tau_offset_ns": 0.0,
+    "r_squared": 0.999,
+    "residuals_us": [
+      0.0
+    ],
+    "outlier_indices": []
+  }
+}

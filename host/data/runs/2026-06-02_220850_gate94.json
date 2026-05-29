@@ -1,0 +1,20 @@
+{
+  "timestamp": "2026-06-02_220850",
+  "gate": 94,
+  "data_points": [
+    {
+      "h_mm": 100.0,
+      "v_true_ms": 1.4,
+      "dt_meas_us": 7290.0,
+      "v_meas_ms": 1.399
+    }
+  ],
+  "result": {
+    "l_eff_um": 10094.0,
+    "tau_offset_ns": 0.0,
+    "r_squared": 1.0,
+    "residuals_us": [
+      0.0
+    ]
+  }
+}
