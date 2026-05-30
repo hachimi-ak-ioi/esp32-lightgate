@@ -1130,6 +1130,8 @@ dependencies = [
  "esp-println",
  "esp-radio",
  "esp-rtos",
+ "esp32c6",
+ "heapless 0.9.3",
  "minimq",
  "smoltcp",
  "static_cell",

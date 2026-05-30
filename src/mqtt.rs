@@ -1,38 +1,43 @@
 //! WiFi + MQTT 发布客户端（基于 minimq）
+//!
+//! Actor 模型——其他任务通过 `MQTT_MAILBOX` 队列向本模块发送发布请求。
 
 extern crate alloc;
 
 use alloc::string::String;
 
 use core::str::FromStr;
-use core::sync::atomic::{AtomicI16, AtomicU16, AtomicU32, Ordering};
 
 use embassy_net::dns::{DnsQueryType, DnsSocket};
 use embassy_net::tcp::TcpSocket;
 use embassy_net::{Runner, Stack, StackResources};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::{Channel, TryReceiveError};
-use embassy_time::{Duration, Timer};
+use embassy_sync::channel::Channel;
+use embassy_time::{Duration, Timer, with_timeout};
 use esp_radio::wifi::scan::ScanConfig;
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{AuthenticationMethod, Config as WifiConfig, Ssid, WifiController};
+use heapless::String as HString;
 use minimq::{ConfigBuilder, Publication, QoS, Session};
 use static_cell::StaticCell;
 
 // ── 凭据 ───────────────────────────────────────────────────────────────
 const DEVICE_NONCE: &str = "a3f1";
-const WIFI_SSID: &str = "genshin";
-const WIFI_PASS: &str = "1145141919810";
-const BROKER_HOST: &str = "192.168.137.1";
+const WIFI_SSID: &str = "c406_2.4G";
+const WIFI_PASS: &str = "mzyz1033";
+const BROKER_HOST: &str = "10.131.16.166";
 const BROKER_PORT: u16 = 1883;
 
-// ── 共享最新值 ─────────────────────────────────────────────────────────
-pub static LAST_RH: AtomicU16 = AtomicU16::new(0);
-pub static LAST_TEMP: AtomicI16 = AtomicI16::new(0);
-pub static LAST_SPEED: AtomicU32 = AtomicU32::new(0);
+// ── 发布消息类型 ─────────────────────────────────────────────────────
+/// MQTT actor 的发布请求。
+/// 发送方自行构造完整的 topic 和 payload（通过 `topic()` + 格式化函数）。
+pub struct MqttPublish {
+    pub topic: HString<64>,
+    pub payload: HString<32>,
+}
 
-// ── 测速完成信箱（主循环 → MQTT） ─────────────────────────────────
-pub static SPEED_MAILBOX: Channel<CriticalSectionRawMutex, (), 4> = Channel::new();
+/// MQTT actor 信箱。容量 8，满了会阻塞发送方。
+pub static MQTT_MAILBOX: Channel<CriticalSectionRawMutex, MqttPublish, 8> = Channel::new();
 
 // ── 网络栈初始化 ──────────────────────────────────────────────────────
 
@@ -96,7 +101,6 @@ async fn wifi_scan(ctrl: &mut WifiController<'_>) {
                     ap.channel,
                     ap.ssid.as_str(),
                 );
-                // 也打印原始字节（用于诊断中文 SSID 编码问题）
                 esp_println::println!(
                     "       auth={}  bytes={:02x?}",
                     auth,
@@ -110,31 +114,26 @@ async fn wifi_scan(ctrl: &mut WifiController<'_>) {
 
 // ── MQTT 任务 ──────────────────────────────────────────────────────────
 
-#[embassy_executor::task]
-pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'static>) {
-    // ── 扫描附近 AP ──────────────────────────────────────────────
-    wifi_scan(&mut controller).await;
-
-    wifi_connect(&mut controller);
-
-    // ── 触发连接（关联 AP，失败自动重试） ─────────────────────────
-    esp_println::println!("[wifi] connecting to AP...");
+/// 尝试关联 AP（含自动重试和 3 秒退避）
+async fn wifi_connect_and_wait(ctrl: &mut WifiController<'_>) {
+    wifi_connect(ctrl);
     loop {
-        match controller.connect_async().await {
+        match ctrl.connect_async().await {
             Ok(_) => {
-                esp_println::println!("[wifi] connected to AP");
-                break;
+                esp_println::println!("[wifi] connected");
+                return;
             }
             Err(e) => {
                 esp_println::println!("[wifi] connect failed: {:?}, retry...", e);
                 Timer::after(Duration::from_secs(3)).await;
-                wifi_connect(&mut controller);
-                continue;
+                wifi_connect(ctrl);
             }
         }
     }
+}
 
-    // ── 等待 WiFi 链路层就绪 ──────────────────────────────────────
+/// 等待网络栈就绪（链路层 + DHCP）
+async fn wait_for_network(stack: &Stack<'_>) {
     esp_println::println!("[wifi] waiting for link...");
     loop {
         if stack.is_link_up() {
@@ -143,8 +142,6 @@ pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'st
         }
         Timer::after(Duration::from_millis(200)).await;
     }
-
-    // ── 等待 DHCP ────────────────────────────────────────────────
     esp_println::println!("[wifi] waiting for DHCP...");
     loop {
         if stack.config_v4().is_some() {
@@ -152,6 +149,16 @@ pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'st
         }
         Timer::after(Duration::from_millis(200)).await;
     }
+}
+
+#[embassy_executor::task]
+pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'static>) {
+    // ── 扫描附近 AP ──────────────────────────────────────────────
+    wifi_scan(&mut controller).await;
+
+    // ── 首次连接 ────────────────────────────────────────────────
+    wifi_connect_and_wait(&mut controller).await;
+    wait_for_network(&stack).await;
 
     let ip = stack.config_v4().unwrap().address.address();
     esp_println::println!("[wifi] ready, IP: {}", ip);
@@ -162,29 +169,8 @@ pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'st
     loop {
         if !controller.is_connected() {
             esp_println::println!("[wifi] DISCONNECTED, reconnecting...");
-            wifi_connect(&mut controller);
-            loop {
-                match controller.connect_async().await {
-                    Ok(_) => {
-                        esp_println::println!("[wifi] connected!");
-                        break;
-                    }
-                    Err(e) => {
-                        esp_println::println!("[wifi] reconnect failed: {:?}, retry...", e);
-                        Timer::after(Duration::from_secs(3)).await;
-                        wifi_connect(&mut controller);
-                        continue;
-                    }
-                }
-            }
-
-            // 等链接 + DHCP 恢复
-            loop {
-                if stack.config_v4().is_some() && stack.is_link_up() {
-                    break;
-                }
-                Timer::after(Duration::from_millis(200)).await;
-            }
+            wifi_connect_and_wait(&mut controller).await;
+            wait_for_network(&stack).await;
 
             let ip = stack.config_v4().unwrap().address.address();
             esp_println::println!("[wifi] reconnected, IP: {}", ip);
@@ -192,15 +178,15 @@ pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'st
             continue;
         }
 
-        if let Err(()) = mqtt_session(stack, &client_id).await {
-            esp_println::println!("[mqtt] session ended, reconnecting in 8s...");
-            // 等端口 TIME_WAIT 释放
+        if let Err(()) = mqtt_actor(stack, &client_id).await {
+            esp_println::println!("[mqtt] actor ended, reconnecting in 8s...");
             Timer::after(Duration::from_secs(8)).await;
         }
     }
 }
 
-async fn mqtt_session(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
+/// MQTT actor：连接 broker → 循环收信箱消息 → publish
+async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
     // ── 地址解析 (IP 或 DNS) + TCP 连接 ────────────────────────
     let mut sock_rx = [0u8; 1024];
     let mut sock_tx = [0u8; 1024];
@@ -225,7 +211,6 @@ async fn mqtt_session(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
         };
 
     let mut socket = TcpSocket::new(stack, &mut sock_rx, &mut sock_tx);
-    // 不设 read timeout — 让 minimq 自己的 keepalive 驱动超时
     if let Err(e) = socket.connect((broker_ip, BROKER_PORT)).await {
         esp_println::println!("[mqtt] TCP connect error: {:?}", e);
         socket.close();
@@ -235,7 +220,6 @@ async fn mqtt_session(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
 
     // ── minimq 会话 ────────────────────────────────────────────
     let mut mqtt_buf = [0u8; 1024];
-    // RX=256B (只收 CONNACK/PINGRESP), TX=768B (CONNECT + PUBLISH)
     let mqtt_config = match ConfigBuilder::from_buffer(&mut mqtt_buf, 256) {
         Ok(c) => c,
         Err(e) => {
@@ -252,19 +236,18 @@ async fn mqtt_session(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
             return Err(());
         }
     };
-    let mqtt_config = mqtt_config.keepalive_interval(20);
+    let mqtt_config = mqtt_config.keepalive_interval(10);
     let mut mqtt = Session::new(mqtt_config);
 
     if let Err(e) = mqtt.connect(socket).await {
         esp_println::println!("[mqtt] MQTT connect error: {:?}", e);
-        // socket 已被 move 进 mqtt，不需要手动 close
         Timer::after(Duration::from_secs(5)).await;
         return Err(());
     }
     esp_println::println!("[mqtt] MQTT connected");
 
-    // ── 发布 + 轮询 ─────────────────────────────────────────────
-    // 只通过信箱触发上报
+    // ── Actor 循环 ─────────────────────────────────────────────
+    // 每 100ms tick 一次：drive() 维持 keepalive → 检查信箱
     loop {
         // drive() 非阻塞推进会话（发 ping 维持 keepalive）
         if let Err(e) = mqtt.drive().await {
@@ -272,37 +255,99 @@ async fn mqtt_session(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
             return Err(());
         }
 
-        // 测速信箱——主循环测完速会发通知，收到就立即上报
-        match SPEED_MAILBOX.try_receive() {
-            Ok(()) => {
-                let speed = LAST_SPEED.load(Ordering::Relaxed);
-                let payload = fmt_speed(speed);
-                let t = topic("speed/state");
+        // with_timeout 保证即使无消息也能定期回到 drive()
+        // 100ms 超时而非 1s，减少传感器事件到 MQTT 发布的感测延迟
+        match with_timeout(Duration::from_millis(100), MQTT_MAILBOX.receive()).await {
+            Ok(msg) => {
                 if let Err(e) = mqtt
-                    .publish(Publication::new(&t, payload.as_bytes()).qos(QoS::AtMostOnce))
+                    .publish(
+                        Publication::new(msg.topic.as_str(), msg.payload.as_bytes())
+                            .qos(QoS::AtMostOnce),
+                    )
                     .await
                 {
-                    esp_println::println!("[mqtt] publish speed error: {:?}", e);
+                    esp_println::println!("[mqtt] publish error: {:?}", e);
                     return Err(());
                 }
-                esp_println::println!("[mqtt] speed published");
+                esp_println::println!("[mqtt] published: {}", msg.topic);
             }
-            Err(TryReceiveError::Empty) => {}
+            Err(_) => {} // timeout → 下一轮 loop，drive() 会处理 keepalive
         }
-
-        // 每秒 tick，不繁忙时允许 scheduler 切换
-        Timer::after(Duration::from_secs(1)).await;
     }
 }
 
-fn topic(suffix: &str) -> String {
-    alloc::format!("homeassistant/sensor/lightgate-{}/{}", DEVICE_NONCE, suffix)
+// ── Topic 构造 ─────────────────────────────────────────────────────────
+
+/// 拼接完整 topic：`homeassistant/sensor/lightgate-{nonce}/{suffix}`
+pub fn topic(suffix: &str) -> HString<64> {
+    let mut t = HString::new();
+    t.push_str("homeassistant/sensor/lightgate-").ok();
+    t.push_str(DEVICE_NONCE).ok();
+    t.push('/').ok();
+    t.push_str(suffix).ok();
+    t
 }
 
 // ── 数值格式化 ──────────────────────────────────────────────────────────
 
-fn fmt_speed(mm_s: u32) -> String {
-    let m_s = mm_s / 1000;
-    let cm = (mm_s % 1000 + 5) / 10;
-    alloc::format!("{}.{:02}", m_s, cm)
+/// 格式化温度或湿度（x10 整数 → "xx.x" 字符串）
+pub fn fmt_x10(val: i32) -> HString<32> {
+    let abs = val.unsigned_abs() as u32;
+    let int = abs / 10;
+    let dec = abs % 10;
+    let mut s = HString::new();
+    if val < 0 {
+        s.push('-').ok();
+    }
+    write_int(&mut s, int);
+    s.push('.').ok();
+    s.push(char::from(b'0' + dec as u8)).ok();
+    s
+}
+
+/// 格式化速度（mm/s → "x.xx" m/s）
+pub fn fmt_speed(mm_s: u32) -> HString<32> {
+    let mut m_s = mm_s / 1000;
+    let mut cm = (mm_s % 1000 + 5) / 10;
+    if cm >= 100 {
+        cm = 0;
+        m_s += 1;
+    }
+    let mut s = HString::new();
+    write_int(&mut s, m_s);
+    s.push('.').ok();
+    s.push(char::from(b'0' + (cm / 10) as u8)).ok();
+    s.push(char::from(b'0' + (cm % 10) as u8)).ok();
+    s
+}
+
+/// 格式化遮光时长（μs → "xxx.xxx" ms）
+pub fn fmt_dt(dt_us: u32) -> HString<32> {
+    let ms = dt_us / 1000;
+    let frac = dt_us % 1000;
+    let mut s = HString::new();
+    write_int(&mut s, ms);
+    s.push('.').ok();
+    let hundreds = frac / 100;
+    let tens = (frac / 10) % 10;
+    let ones = frac % 10;
+    s.push(char::from(b'0' + hundreds as u8)).ok();
+    s.push(char::from(b'0' + tens as u8)).ok();
+    s.push(char::from(b'0' + ones as u8)).ok();
+    s
+}
+
+fn write_int(s: &mut HString<32>, mut n: u32) {
+    if n == 0 {
+        s.push('0').ok();
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    s.push_str(core::str::from_utf8(&buf[i..]).unwrap()).ok();
 }

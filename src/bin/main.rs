@@ -9,14 +9,14 @@ use embassy_time::{Duration, Timer};
 use lightgate::dht22::Dht22;
 use lightgate::gate::*;
 use lightgate::mqtt::{
-    init_stack, net_task, mqtt_task, LAST_RH, LAST_SPEED, LAST_TEMP, SPEED_MAILBOX,
+    fmt_dt, fmt_speed, fmt_x10, init_stack, mqtt_task, net_task, topic, MqttPublish, MQTT_MAILBOX,
 };
 use lightgate::ws2812::colors::{BLUE, GREEN, RED};
 use lightgate::ws2812::Ws2812;
 use esp_radio::wifi::WifiController;
 
-use esp_hal::gpio::{Flex, Input, InputConfig, Level, Pull};
-use esp_hal::rmt::{Channel as RmtChannel, Rmt, Tx, TxChannelConfig, TxChannelCreator};
+use esp_hal::gpio::{Input, InputConfig, Level, Pull};
+use esp_hal::rmt::{Channel as RmtChannel, Rmt, Rx, RxChannelConfig, RxChannelCreator, Tx, TxChannelConfig, TxChannelCreator};
 use esp_hal::time::Rate;
 use esp_hal::timer::timg::TimerGroup;
 use esp_hal::{Async, clock::CpuClock};
@@ -24,7 +24,17 @@ use esp_hal::{Async, clock::CpuClock};
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     esp_println::println!("!!! PANIC: {info}");
-    loop {}
+    esp_println::println!("!!! System will reset in 1 second...");
+
+    // 忙等约 1 秒，让 JTAG 日志刷出后再复位
+    // 使用 volatile 防编译器优化删掉循环
+    let mut _dummy = 0u32;
+    for _ in 0..8_000_000 {
+        unsafe { core::ptr::read_volatile(&_dummy); }
+    }
+
+    // 软复位——避免设备永挂等待人工断电
+    esp_hal::system::software_reset()
 }
 
 extern crate alloc;
@@ -33,20 +43,23 @@ esp_bootloader_esp_idf::esp_app_desc!();
 // ── 配置 ────────────────────────────────────────────────────────────────
 const OBJECT_LENGTH_MM: u32 = 10;
 
-// 门状态更新队列  gate_task → led_task
-static STATE_QUEUE: StateQueue = Channel::new();
-// 测速事件队列  gate_task → main
+// ── 跨任务队列 ───────────────────────────────────────────────────────────
+
+/// LED actor 命令信箱
+static LED_MAILBOX: LedMailbox = Channel::new();
+/// 测速事件队列  gate_task → speed_actor
 static SPEED_QUEUE: SpeedQueue = Channel::new();
 
 // ── 光电门采样任务 ─────────────────────────────────────────────────────
 
 #[embassy_executor::task]
 async fn gate_task(gate_id: usize, gate: LightGate) {
-    gate.run(gate_id, &STATE_QUEUE, &SPEED_QUEUE).await;
+    gate.run(gate_id, &LED_MAILBOX, &SPEED_QUEUE).await;
 }
 
-// ── LED 状态机任务 ─────────────────────────────────────────────────────
-const MAX_GATES: usize = 2;
+// ── LED actor ──────────────────────────────────────────────────────────
+
+const MAX_GATES: usize = 1;  // 当前只使用了一路光电门（gate_id=0），如需扩展改为 2
 
 #[embassy_executor::task]
 async fn led_task(mut ws: Ws2812) {
@@ -58,21 +71,82 @@ async fn led_task(mut ws: Ws2812) {
     ws.write(GREEN).await;
 
     loop {
-        let (gid, state) = STATE_QUEUE.receive().await;
-        gate_states[gid] = state;
+        match LED_MAILBOX.receive().await {
+            LedCommand::GateState(gid, state) => {
+                if gid >= MAX_GATES {
+                    esp_println::println!("[led] invalid gate_id={gid} >= MAX_GATES");
+                    continue;
+                }
+                gate_states[gid] = state;
 
-        let color = if gate_states.iter().any(|s| *s == GateState::JustCompleted) {
-            BLUE
-        } else if gate_states.iter().any(|s| *s == GateState::Blocked) {
-            RED
+                let color =
+                    if gate_states.iter().any(|s| *s == GateState::JustCompleted) {
+                        BLUE
+                    } else if gate_states.iter().any(|s| *s == GateState::Blocked) {
+                        RED
+                    } else {
+                        GREEN
+                    };
+
+                if last_color != Some(color) {
+                    last_color = Some(color);
+                    ws.write(color).await;
+                }
+            }
+        }
+    }
+}
+
+// ── 测速 actor ──────────────────────────────────────────────────────────
+
+#[embassy_executor::task]
+async fn speed_actor() {
+    esp_println::println!("[speed] started.");
+
+    loop {
+        let (gate_id, t_enter, t_exit) = SPEED_QUEUE.receive().await;
+        let dt_us = (t_exit - t_enter).as_micros();
+
+        if dt_us == 0 {
+            esp_println::println!("[speed] Error: dt=0 (too fast?)");
+            continue;
+        }
+        if dt_us < 50 {
+            esp_println::println!("[speed] Warning: dt={dt_us}us too short, ignoring noise",);
+            continue;
+        }
+
+        let speed_mm_s = OBJECT_LENGTH_MM as u64 * 1_000_000 / dt_us;
+
+        // 向 MQTT actor 发送发布请求（满则丢弃，防背压阻塞门检测）
+        if MQTT_MAILBOX.try_send(MqttPublish {
+            topic: topic("speed/state"),
+            payload: fmt_speed(speed_mm_s as u32),
+        }).is_err() {
+            esp_println::println!("[speed] MQTT mailbox full, dropping speed/state");
+        }
+        if MQTT_MAILBOX.try_send(MqttPublish {
+            topic: topic("dt/state"),
+            payload: fmt_dt(dt_us as u32),
+        }).is_err() {
+            esp_println::println!("[speed] MQTT mailbox full, dropping dt/state");
+        }
+
+        let m_s = speed_mm_s as u32 / 1000;
+        let cm = (speed_mm_s as u32 % 1000 + 5) / 10;
+        let (cm_fmt, m_fmt) = if cm >= 100 {
+            (0u32, m_s + 1)
         } else {
-            GREEN
+            (cm, m_s)
         };
 
-        if last_color != Some(color) {
-            last_color = Some(color);
-            ws.write(color).await;
-        }
+        esp_println::println!(
+            "[speed gate-{}] dt={} us, speed={}.{:02} m/s",
+            gate_id,
+            dt_us,
+            m_fmt,
+            cm_fmt,
+        );
     }
 }
 
@@ -91,12 +165,26 @@ async fn dht22_task(mut sensor: Dht22) {
                 let sp = if sign == ' ' { "" } else { "-" };
                 esp_println::println!(
                     "[dht22] RH={}.{}%  temp={}{}.{:02}°C",
-                    rh / 10, rh % 10,
-                    sp, t_abs / 10, t_abs % 10,
+                    rh / 10,
+                    rh % 10,
+                    sp,
+                    t_abs / 10,
+                    t_abs % 10,
                 );
 
-                LAST_RH.store(rh, core::sync::atomic::Ordering::Relaxed);
-                LAST_TEMP.store(temp, core::sync::atomic::Ordering::Relaxed);
+                // 向 MQTT actor 发送发布请求（满则丢弃）
+                if MQTT_MAILBOX.try_send(MqttPublish {
+                    topic: topic("temp/state"),
+                    payload: fmt_x10(temp as i32),
+                }).is_err() {
+                    esp_println::println!("[dht22] MQTT mailbox full, dropping temp/state");
+                }
+                if MQTT_MAILBOX.try_send(MqttPublish {
+                    topic: topic("rh/state"),
+                    payload: fmt_x10(rh as i32),
+                }).is_err() {
+                    esp_println::println!("[dht22] MQTT mailbox full, dropping rh/state");
+                }
             }
             Err(e) => esp_println::println!("[dht22] error: {:?}", e),
         }
@@ -104,7 +192,8 @@ async fn dht22_task(mut sensor: Dht22) {
     }
 }
 
-// ── 主程序 ─────────────────────────────────────────────────────────────
+// ── 主程序（只 init + spawn，不阻塞） ─────────────────────────────────
+
 #[esp_rtos::main]
 async fn main(spawner: Spawner) -> ! {
     esp_println::println!("[init] Booting lightgate...");
@@ -120,16 +209,20 @@ async fn main(spawner: Spawner) -> ! {
     esp_println::println!("[init] RTOS started");
 
     // ── WiFi + Network ───────────────────────────────────────────────
-    let (wifi_ctrl, interfaces) = esp_radio::wifi::new(peripherals.WIFI, Default::default()).unwrap();
+    let (wifi_ctrl, interfaces) =
+        esp_radio::wifi::new(peripherals.WIFI, Default::default()).unwrap();
+    // SAFETY: wifi_ctrl 和 interface 移入 'static 生命周期，因为 mqtt_task 和 net_task
+    //         永久持有它们（spawn 后永不归还），所有权不会二次释放或并发访问。
     let wifi_ctrl: WifiController<'static> = unsafe { core::mem::transmute(wifi_ctrl) };
-    let interface: esp_radio::wifi::Interface<'static> = unsafe { core::mem::transmute(interfaces.station) };
+    let interface: esp_radio::wifi::Interface<'static> =
+        unsafe { core::mem::transmute(interfaces.station) };
 
     let (stack, runner) = init_stack(interface);
     spawner.spawn(net_task(runner).unwrap());
     spawner.spawn(mqtt_task(wifi_ctrl, stack).unwrap());
     esp_println::println!("[init] WiFi + MQTT tasks spawned");
 
-    // ── 外设传感器 ─────────────────────────────────────────────────────
+    // ── 外设 ────────────────────────────────────────────────────────────
     let sensor = Input::new(peripherals.GPIO7, InputConfig::default().with_pull(Pull::Up));
     let rmt = Rmt::new(peripherals.RMT, Rate::from_mhz(80))
         .unwrap()
@@ -144,41 +237,35 @@ async fn main(spawner: Spawner) -> ! {
         .unwrap()
         .with_pin(peripherals.GPIO8);
 
-    // ── DHT22 ─────────────────────────────────────────────────────────
-    let flex = Flex::new(peripherals.GPIO18);
-    let flex: Flex<'static> = unsafe { core::mem::transmute(flex) };
-    let dht22 = Dht22::new(flex);
+    // RMT 通道 0 → TX（WS2812），通道 2 → RX（DHT22）
+    // 分频器 80：80 MHz 源时钟 → 1 tick = 1 μs
+    let rx_config = RxChannelConfig::default()
+        .with_clk_divider(80)
+        .with_idle_threshold(250) // 250 µs 空闲检测（DHT22 数据位最长 70µs，留 3×余量）
+        .with_memsize(2); // 2 blocks = 96 个 PulseCode 槽位，DHT22 ~83 个边沿绰绰有余
+    // SAFETY: rmt.channel2/RmtChannel 移入 'static，因 Dht22 被 dht22_task 永久持有。
+    // ESP32-C6: channel 0-1 → TX，channel 2-3 → RX 硬绑定。
+    let dht_rx: RmtChannel<'static, Async, Rx> =
+        unsafe { core::mem::transmute(rmt.channel2.configure_rx(&rx_config).unwrap().with_pin(peripherals.GPIO18)) };
+    // ticks_per_us=1：80 MHz / 80 = 1 MHz → 1 tick = 1 μs
+    let dht22 = Dht22::new(dht_rx, 18, 1);
 
     // ── 启动传感器任务 ─────────────────────────────────────────────────
+    // SAFETY: sensor/led 移入 'static 生命周期，因 LightGate/Ws2812 被 gate_task/led_task
+    //         永久持有（spawn 后永不归还），所有权不会二次释放或并发访问。
     let sensor: Input<'static> = unsafe { core::mem::transmute(sensor) };
-    let gate = LightGate::new(sensor);
+    let gate = LightGate::new(sensor, GateMode::ThroughBeam);
     let led: RmtChannel<'static, Async, Tx> = unsafe { core::mem::transmute(led) };
     let ws = Ws2812::new(led);
 
     spawner.spawn(gate_task(0, gate).unwrap());
     spawner.spawn(led_task(ws).unwrap());
     spawner.spawn(dht22_task(dht22).unwrap());
-    esp_println::println!("[init] Sensor tasks spawned. (L={}mm)", OBJECT_LENGTH_MM);
+    spawner.spawn(speed_actor().unwrap());
+    esp_println::println!("[init] All tasks spawned (L={}mm)", OBJECT_LENGTH_MM);
 
-    // ── 主循环：测速 ──────────────────────────────────────────────────
+    // idle，永不返回
     loop {
-        let (gate_id, t_enter, t_exit) = SPEED_QUEUE.receive().await;
-        let dt_us = (t_exit - t_enter).as_micros();
-
-        if dt_us == 0 {
-            esp_println::println!("[main] Error: dt=0 (too fast?)");
-            continue;
-        }
-
-        let speed_mm_s = OBJECT_LENGTH_MM as u64 * 1_000_000 / dt_us;
-        LAST_SPEED.store(speed_mm_s as u32, core::sync::atomic::Ordering::Relaxed);
-
-        // 通知 MQTT 任务立即上报（信箱满则丢弃，latest 值已被 atomic 记录）
-        SPEED_MAILBOX.try_send(()).ok();
-
-        let m_s = speed_mm_s as u32 / 1000;
-        let cm_s = (speed_mm_s as u32 % 1000 + 5) / 10;
-
-        esp_println::println!("[main  gate-{}] dt={} us, speed={}.{:02} m/s", gate_id, dt_us, m_s, cm_s);
+        Timer::after(Duration::from_secs(3600)).await;
     }
 }

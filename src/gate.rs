@@ -2,8 +2,11 @@
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
-use embassy_time::{Duration, Instant, Timer};
+use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::gpio::Input;
+
+/// 边沿等待超时：10 秒无物体通过则复位（防永久挂死）
+const EDGE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // ── 门状态 ──────────────────────────────────────────────────────────────
 
@@ -18,83 +21,120 @@ pub enum GateState {
     JustCompleted,
 }
 
-/// 根据多路门状态，按优先级计算复合 LED 颜色
-///
-/// 优先级：JustCompleted > Blocked > Idle
-pub fn composite_led_color(states: &[GateState]) -> (u8, u8, u8) {
-    if states.iter().any(|s| *s == GateState::JustCompleted) {
-        return (0, 0, 128);
-    }
-    if states.iter().any(|s| *s == GateState::Blocked) {
-        return (128, 0, 0);
-    }
-    (0, 20, 0)
+// ── LED 命令信箱 ────────────────────────────────────────────────────────
+
+/// LED actor 支持的命令
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LedCommand {
+    /// 某路光电门状态改变
+    GateState(usize, GateState),
 }
 
-// ── 队列元素类型 ─────────────────────────────────────────────────────────
+/// LED actor 信箱
+pub type LedMailbox = Channel<CriticalSectionRawMutex, LedCommand, 8>;
 
-/// 状态更新队列元素：(gate_id, state)
-pub type StateQueueElement = (usize, GateState);
+// ── 测速队列 ─────────────────────────────────────────────────────────────
+
 /// 测速队列元素：(gate_id, t_enter, t_exit)
 pub type SpeedQueueElement = (usize, Instant, Instant);
 
-/// 状态更新队列
-pub type StateQueue = Channel<CriticalSectionRawMutex, StateQueueElement, 8>;
-/// 测速队列
+/// 测速队列（gate_task → speed_actor）
 pub type SpeedQueue = Channel<CriticalSectionRawMutex, SpeedQueueElement, 4>;
 
 // ── 光电门 ──────────────────────────────────────────────────────────────
 
+/// 光电门传感器类型
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GateMode {
+    /// 反射式（FC-52）：无物体 = HIGH，遮挡 = LOW
+    Reflective,
+    /// 对射式：无物体 = LOW，遮挡 = HIGH
+    ThroughBeam,
+}
+
 /// 单路光电门（传感器 + 防抖 + 采样循环）
 pub struct LightGate {
     sensor: Input<'static>,
+    mode: GateMode,
 }
 
 impl LightGate {
-    pub fn new(sensor: Input<'static>) -> Self {
-        Self { sensor }
+    pub fn new(sensor: Input<'static>, mode: GateMode) -> Self {
+        Self { sensor, mode }
     }
 
-    pub async fn wait_enter(&mut self) -> Instant {
-        self.sensor.wait_for_falling_edge().await;
-        let t = Instant::now();
-        Timer::after(Duration::from_micros(1500)).await;
-        t
+    /// 等待指定边沿，带超时保护。
+    /// 返回 `Some(Instant)` 在边沿发生时，`None` 在超时时。
+    async fn wait_edge(&mut self, expect_falling: bool) -> Option<Instant> {
+        let r: Result<(), _> = if expect_falling {
+            with_timeout(EDGE_TIMEOUT, self.sensor.wait_for_falling_edge()).await
+        } else {
+            with_timeout(EDGE_TIMEOUT, self.sensor.wait_for_rising_edge()).await
+        };
+        match r {
+            Ok(()) => {
+                let t = Instant::now();
+                // 短时电平确认（~50μs）去噪，远快于旧版的 1500μs 固定延迟
+                Timer::after(Duration::from_micros(50)).await;
+                Some(t)
+            }
+            Err(_) => {
+                esp_println::println!("[gate] edge wait timeout, resetting...");
+                None
+            }
+        }
     }
 
-    pub async fn wait_exit(&mut self) -> Instant {
-        self.sensor.wait_for_rising_edge().await;
-        let t = Instant::now();
-        Timer::after(Duration::from_micros(1500)).await;
-        t
+    /// 等待物体进入（进入边沿 + 去噪）。
+    pub async fn wait_enter(&mut self) -> Option<Instant> {
+        let expect_falling = match self.mode {
+            GateMode::Reflective => true,
+            GateMode::ThroughBeam => false,
+        };
+        self.wait_edge(expect_falling).await
+    }
+
+    /// 等待物体离开（离开边沿 + 去噪）。
+    pub async fn wait_exit(&mut self) -> Option<Instant> {
+        let expect_falling = match self.mode {
+            GateMode::Reflective => false,
+            GateMode::ThroughBeam => true,
+        };
+        self.wait_edge(expect_falling).await
     }
 
     /// 运行完整光电门采样循环。
-    ///
-    /// 阻塞当前任务，持续发送状态更新到 `state_queue` 和测速事件到 `speed_queue`。
     pub async fn run(
         mut self,
         gate_id: usize,
-        state_queue: &StateQueue,
+        led_mailbox: &LedMailbox,
         speed_queue: &SpeedQueue,
     ) {
         esp_println::println!("[gate-{}] started.", gate_id);
 
         loop {
             // ── 物体进入 ──
-            let t_enter = self.wait_enter().await;
-            state_queue.send((gate_id, GateState::Blocked)).await;
+            let Some(t_enter) = self.wait_enter().await else { continue; };
+            led_mailbox
+                .send(LedCommand::GateState(gate_id, GateState::Blocked))
+                .await;
 
             // ── 物体离开 ──
-            let t_exit = self.wait_exit().await;
-            state_queue.send((gate_id, GateState::JustCompleted)).await;
+            let Some(t_exit) = self.wait_exit().await else { continue; };
+            led_mailbox
+                .send(LedCommand::GateState(gate_id, GateState::JustCompleted))
+                .await;
 
-            // 推送测速事件
-            speed_queue.send((gate_id, t_enter, t_exit)).await;
+            // 推送测速事件（队列满则丢弃，防背压阻塞门检测）
+            if speed_queue.try_send((gate_id, t_enter, t_exit)).is_err() {
+                esp_println::println!("[gate-{}] speed queue full, dropping event", gate_id);
+            }
 
             // 展示结果色，然后恢复待测
             Timer::after(Duration::from_millis(200)).await;
-            state_queue.send((gate_id, GateState::Idle)).await;
+            led_mailbox
+                .send(LedCommand::GateState(gate_id, GateState::Idle))
+                .await;
         }
     }
 }

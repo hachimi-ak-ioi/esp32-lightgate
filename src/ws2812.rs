@@ -56,9 +56,9 @@ struct CacheEntry {
 struct PulsesCache {
     entries: [CacheEntry; CACHE_SIZE],
     count: usize,
-    tick: u8,
+    tick: u64,
     /// 每次命中/写入时递增，追踪条目新鲜度
-    freshness: [u8; CACHE_SIZE],
+    freshness: [u64; CACHE_SIZE],
 }
 
 impl PulsesCache {
@@ -75,11 +75,13 @@ impl PulsesCache {
         }
     }
 
-    /// 查找颜色。命中则返回已编码脉冲（所有权转移，避免 borrow 冲突）。
-    fn lookup(&self, color: Rgb) -> Option<&[PulseCode; PULSE_COUNT]> {
-        for i in 0..CACHE_SIZE {
+    /// 查找颜色。命中则返回已编码脉冲（按值拷贝）并刷新 freshness。
+    fn lookup(&mut self, color: Rgb) -> Option<[PulseCode; PULSE_COUNT]> {
+        for i in 0..self.count {
             if self.entries[i].color == color {
-                return Some(&self.entries[i].pulses);
+                self.freshness[i] = self.tick;
+                self.tick = self.tick.wrapping_add(1);
+                return Some(self.entries[i].pulses);
             }
         }
         None
@@ -111,7 +113,7 @@ impl PulsesCache {
     }
 }
 
-// ── WS2812 驱动 ────────────────────────────────────────────────────────
+// ── WS2812 驱动───────────────────────────────
 
 /// WS2812 RGB LED 驱动（含 LRU 编码缓存）
 pub struct Ws2812 {
@@ -132,8 +134,8 @@ impl Ws2812 {
 
     /// 设置 LED 颜色。
     pub async fn write(&mut self, color: Rgb) {
-        // 缓存命中：复制脉冲（100 B，无 alloc），直接发送，跳过编码
-        if let Some(&pulses) = self.cache.lookup(color) {
+        // 缓存命中：从 cache 中直接取出脉冲（按值拷贝），跳过编码
+        if let Some(pulses) = self.cache.lookup(color) {
             self.channel.transmit(&pulses).await.unwrap();
             return;
         }
