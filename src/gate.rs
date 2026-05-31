@@ -7,6 +7,8 @@ use esp_hal::gpio::Input;
 
 /// 边沿等待超时：10 秒无物体通过则复位（防永久挂死）
 const EDGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// 边沿去噪延时（微秒）：等待电平稳定后再记录时间戳
+const EDGE_DEBOUNCE_US: u64 = 50;
 
 // ── 门状态 ──────────────────────────────────────────────────────────────
 
@@ -59,6 +61,11 @@ pub struct LightGate {
 }
 
 impl LightGate {
+    /// 创建一路光电门。
+    ///
+    /// - `sensor`：已配置为输入（建议内部上拉）的 GPIO 引脚
+    /// - `mode`：[`GateMode::ThroughBeam`] 或 [`GateMode::Reflective`]，
+    ///   决定进入和离开时各等待哪个边沿
     pub fn new(sensor: Input<'static>, mode: GateMode) -> Self {
         Self { sensor, mode }
     }
@@ -74,8 +81,8 @@ impl LightGate {
         match r {
             Ok(()) => {
                 let t = Instant::now();
-                // 短时电平确认（~50μs）去噪，远快于旧版的 1500μs 固定延迟
-                Timer::after(Duration::from_micros(50)).await;
+                // 短时电平确认去噪
+                Timer::after(Duration::from_micros(EDGE_DEBOUNCE_US)).await;
                 Some(t)
             }
             Err(_) => {

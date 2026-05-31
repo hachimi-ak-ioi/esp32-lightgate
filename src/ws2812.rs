@@ -133,17 +133,24 @@ impl Ws2812 {
     }
 
     /// 设置 LED 颜色。
+    ///
+    /// 发送失败时记录日志但不 panic，LED 短暂不亮不影响系统功能。
     pub async fn write(&mut self, color: Rgb) {
         // 缓存命中：从 cache 中直接取出脉冲（按值拷贝），跳过编码
         if let Some(pulses) = self.cache.lookup(color) {
-            self.channel.transmit(&pulses).await.unwrap();
+            if let Err(e) = self.channel.transmit(&pulses).await {
+                esp_println::println!("[ws] transmit error (cached): {:?}", e);
+            }
             return;
         }
 
         // 缓存未命中：编码、发送、写入缓存
         self.encode(color);
-        self.channel.transmit(&self.buffer).await.unwrap();
-        self.cache.insert(color, &self.buffer);
+        if let Err(e) = self.channel.transmit(&self.buffer).await {
+            esp_println::println!("[ws] transmit error (encoded): {:?}", e);
+        } else {
+            self.cache.insert(color, &self.buffer);
+        }
     }
 
     fn encode(&mut self, color: Rgb) {

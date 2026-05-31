@@ -105,6 +105,14 @@ impl Dht22 {
 
     /// 解析 DHT22 RMT 脉冲序列 → 40 bit 原始数据。
     ///
+    /// 拆分为两步：`parse_bits()` 从脉冲中提取 40bit，`validate()` 做校验和+量程检查。
+    fn parse_pulses(&self, pulses: &[PulseCode]) -> Result<(u16, i16), Error> {
+        let data = self.parse_bits(pulses, self.ticks_per_us)?;
+        Self::validate(data)
+    }
+
+    /// 从 RMT PulseCode 序列中提取 40 bit 数据。
+    ///
     /// 一个 DHT22 数据位 = 50µs 低电平 + 26µs（'0'）或 70µs（'1'）高电平，
     /// 对应的 RMT PulseCode 包含两个连续电平区间。由于 RMT 启动采样的初始电平
     /// 可能为 HIGH 或 LOW，相位会随机偏移，导致：
@@ -112,12 +120,8 @@ impl Dht22 {
     /// - `(High, 26, Low, 50)`: length1 是数据，length2 是 50µs 锚点
     ///
     /// 解析策略：动态识别 50µs 锚点，取另一个区间作为数据位值。
-    fn parse_pulses(&self, pulses: &[PulseCode]) -> Result<(u16, i16), Error> {
-        let tp = self.ticks_per_us;
-
-        // 位判别阈值：50 µs 对应 ticks（区分 '0' ~26µs 和 '1' ~70µs）
+    fn parse_bits(&self, pulses: &[PulseCode], tp: u16) -> Result<[u8; 5], Error> {
         let bit_thresh = 50 * tp;
-        // 50µs 锚点容忍范围：±15µs
         let anchor_range = 15 * tp;
 
         let mut data = [0u8; 5];
@@ -127,22 +131,18 @@ impl Dht22 {
             let len1 = code.length1();
             let len2 = code.length2();
 
-            // 跳过结束标记或未发生电平翻转的噪声
             if len1 == 0 || len2 == 0 || code.level1() == code.level2() {
                 continue;
             }
 
-            // 动态识别：哪个区间是 ~50µs 的锚点，另一个就是数据
             let data_dur = if len1.abs_diff(50 * tp) <= anchor_range {
-                len2 // len1 是锚点 → len2 是数据
+                len2
             } else if len2.abs_diff(50 * tp) <= anchor_range {
-                len1 // len2 是锚点 → len1 是数据
+                len1
             } else {
-                // 找不到 50µs 锚点 → 前导码(80+80)或杂波，跳过
                 continue;
             };
 
-            // 数据位值必须在 [15, 75] µs（'0' ~26, '1' ~70）
             if data_dur < 15 * tp || data_dur > 75 * tp {
                 continue;
             }
@@ -162,10 +162,12 @@ impl Dht22 {
             return Err(Error::Timeout);
         }
 
-        // ── 校验和 ──────────────────────────────────────────
-        let checksum = data[..4]
-            .iter()
-            .fold(0u8, |s, v| s.wrapping_add(*v));
+        Ok(data)
+    }
+
+    /// 校验和验证 + 物理量程检查 + 温湿度解码。
+    fn validate(data: [u8; 5]) -> Result<(u16, i16), Error> {
+        let checksum = data[..4].iter().fold(0u8, |s, v| s.wrapping_add(*v));
         if checksum != data[4] {
             return Err(Error::Checksum {
                 expected: checksum,
@@ -173,7 +175,6 @@ impl Dht22 {
             });
         }
 
-        // ── 数据解码 + 范围验证 ──────────────────────────
         let rh = u16::from_be_bytes([data[0], data[1]]);
         if rh > RH_MAX {
             return Err(Error::OutOfRange {

@@ -7,7 +7,9 @@ use embassy_executor::Spawner;
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Timer};
 use lightgate::dht22::Dht22;
-use lightgate::gate::*;
+use lightgate::gate::{
+    GateState, LedCommand, LedMailbox, LightGate, SpeedQueue, GateMode,
+};
 use lightgate::mqtt::{
     fmt_dt, fmt_speed, fmt_x10, init_stack, mqtt_task, net_task, topic, MqttPublish, MQTT_MAILBOX,
 };
@@ -29,7 +31,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     // 忙等约 1 秒，让 JTAG 日志刷出后再复位
     // 使用 volatile 防编译器优化删掉循环
     let mut _dummy = 0u32;
-    for _ in 0..8_000_000 {
+    for _ in 0..PANIC_DELAY_CYCLES {
+        // SAFETY: read_volatile 防止编译器优化掉延时循环。
+        // _dummy 值的实际内容无关紧要。
         unsafe { core::ptr::read_volatile(&_dummy); }
     }
 
@@ -42,6 +46,9 @@ esp_bootloader_esp_idf::esp_app_desc!();
 
 // ── 配置 ────────────────────────────────────────────────────────────────
 const OBJECT_LENGTH_MM: u32 = 10;
+const HEAP_SIZE: usize = 65536; // 64 KB — 含 WiFi 栈 + DHT22 buffer + MQTT 栈
+/// panic 后忙等待的循环次数（@160 MHz 约 500ms），让 JTAG 日志刷出后再复位
+const PANIC_DELAY_CYCLES: u32 = 8_000_000;
 
 // ── 跨任务队列 ───────────────────────────────────────────────────────────
 
@@ -132,20 +139,11 @@ async fn speed_actor() {
             esp_println::println!("[speed] MQTT mailbox full, dropping dt/state");
         }
 
-        let m_s = speed_mm_s as u32 / 1000;
-        let cm = (speed_mm_s as u32 % 1000 + 5) / 10;
-        let (cm_fmt, m_fmt) = if cm >= 100 {
-            (0u32, m_s + 1)
-        } else {
-            (cm, m_s)
-        };
-
         esp_println::println!(
-            "[speed gate-{}] dt={} us, speed={}.{:02} m/s",
+            "[speed gate-{}] dt={} us, speed={} m/s",
             gate_id,
             dt_us,
-            m_fmt,
-            cm_fmt,
+            fmt_speed(speed_mm_s as u32),
         );
     }
 }
@@ -200,7 +198,7 @@ async fn main(spawner: Spawner) -> ! {
 
     let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
-    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 65536);
+    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: HEAP_SIZE);
 
     let timg0 = TimerGroup::new(peripherals.TIMG0);
     let sw_interrupt =
@@ -210,7 +208,8 @@ async fn main(spawner: Spawner) -> ! {
 
     // ── WiFi + Network ───────────────────────────────────────────────
     let (wifi_ctrl, interfaces) =
-        esp_radio::wifi::new(peripherals.WIFI, Default::default()).unwrap();
+        esp_radio::wifi::new(peripherals.WIFI, Default::default())
+            .expect("[init] WiFi init failed");
     // SAFETY: wifi_ctrl 和 interface 移入 'static 生命周期，因为 mqtt_task 和 net_task
     //         永久持有它们（spawn 后永不归还），所有权不会二次释放或并发访问。
     let wifi_ctrl: WifiController<'static> = unsafe { core::mem::transmute(wifi_ctrl) };
@@ -218,14 +217,14 @@ async fn main(spawner: Spawner) -> ! {
         unsafe { core::mem::transmute(interfaces.station) };
 
     let (stack, runner) = init_stack(interface);
-    spawner.spawn(net_task(runner).unwrap());
-    spawner.spawn(mqtt_task(wifi_ctrl, stack).unwrap());
+    spawner.spawn(net_task(runner).expect("[init] spawn net_task failed"));
+    spawner.spawn(mqtt_task(wifi_ctrl, stack).expect("[init] spawn mqtt_task failed"));
     esp_println::println!("[init] WiFi + MQTT tasks spawned");
 
     // ── 外设 ────────────────────────────────────────────────────────────
     let sensor = Input::new(peripherals.GPIO7, InputConfig::default().with_pull(Pull::Up));
     let rmt = Rmt::new(peripherals.RMT, Rate::from_mhz(80))
-        .unwrap()
+        .expect("[init] RMT init failed")
         .into_async();
     let tx_config = TxChannelConfig::default()
         .with_clk_divider(1)
@@ -234,7 +233,7 @@ async fn main(spawner: Spawner) -> ! {
     let led = rmt
         .channel0
         .configure_tx(&tx_config)
-        .unwrap()
+        .expect("[init] RMT TX ch0 config failed")
         .with_pin(peripherals.GPIO8);
 
     // RMT 通道 0 → TX（WS2812），通道 2 → RX（DHT22）
@@ -246,7 +245,10 @@ async fn main(spawner: Spawner) -> ! {
     // SAFETY: rmt.channel2/RmtChannel 移入 'static，因 Dht22 被 dht22_task 永久持有。
     // ESP32-C6: channel 0-1 → TX，channel 2-3 → RX 硬绑定。
     let dht_rx: RmtChannel<'static, Async, Rx> =
-        unsafe { core::mem::transmute(rmt.channel2.configure_rx(&rx_config).unwrap().with_pin(peripherals.GPIO18)) };
+        unsafe { core::mem::transmute(
+            rmt.channel2.configure_rx(&rx_config)
+                .expect("[init] RMT RX ch2 config failed")
+                .with_pin(peripherals.GPIO18)) };
     // ticks_per_us=1：80 MHz / 80 = 1 MHz → 1 tick = 1 μs
     let dht22 = Dht22::new(dht_rx, 18, 1);
 
@@ -258,10 +260,10 @@ async fn main(spawner: Spawner) -> ! {
     let led: RmtChannel<'static, Async, Tx> = unsafe { core::mem::transmute(led) };
     let ws = Ws2812::new(led);
 
-    spawner.spawn(gate_task(0, gate).unwrap());
-    spawner.spawn(led_task(ws).unwrap());
-    spawner.spawn(dht22_task(dht22).unwrap());
-    spawner.spawn(speed_actor().unwrap());
+    spawner.spawn(gate_task(0, gate).expect("[init] spawn gate_task failed"));
+    spawner.spawn(led_task(ws).expect("[init] spawn led_task failed"));
+    spawner.spawn(dht22_task(dht22).expect("[init] spawn dht22_task failed"));
+    spawner.spawn(speed_actor().expect("[init] spawn speed_actor failed"));
     esp_println::println!("[init] All tasks spawned (L={}mm)", OBJECT_LENGTH_MM);
 
     // idle，永不返回

@@ -1117,13 +1117,10 @@ checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
 name = "lightgate"
 version = "0.1.0"
 dependencies = [
- "critical-section",
  "embassy-executor",
  "embassy-net",
  "embassy-sync 0.8.0",
  "embassy-time",
- "embedded-io 0.7.1",
- "embedded-io-async 0.7.0",
  "esp-alloc",
  "esp-bootloader-esp-idf",
  "esp-hal",
@@ -1133,7 +1130,6 @@ dependencies = [
  "esp32c6",
  "heapless 0.9.3",
  "minimq",
- "smoltcp",
  "static_cell",
 ]
 

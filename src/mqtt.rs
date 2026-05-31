@@ -41,6 +41,10 @@ pub static MQTT_MAILBOX: Channel<CriticalSectionRawMutex, MqttPublish, 8> = Chan
 
 // ── 网络栈初始化 ──────────────────────────────────────────────────────
 
+/// 创建并返回 `embassy-net` 网络栈。
+///
+/// `device` 由 `esp_radio::wifi::new()` 返回的 station interface 提供。
+/// 返回值中的 `Stack` 传递给 `mqtt_task`，`Runner` 必须 spawn 为 `net_task` 驱动事件循环。
 pub fn init_stack(
     device: esp_radio::wifi::Interface<'static>,
 ) -> (
@@ -53,6 +57,7 @@ pub fn init_stack(
     embassy_net::new(device, config, resources, 0xa3f1_0001)
 }
 
+/// 驱动 `embassy-net` 事件循环。必须在 `init_stack` 后 spawn。
 #[embassy_executor::task]
 pub async fn net_task(mut runner: Runner<'static, esp_radio::wifi::Interface<'static>>) -> ! {
     runner.run().await
@@ -66,7 +71,9 @@ fn wifi_connect(ctrl: &mut WifiController<'_>) {
         .with_ssid(Ssid::from(WIFI_SSID))
         .with_auth_method(AuthenticationMethod::Wpa2Personal)
         .with_password(String::from(WIFI_PASS));
-    ctrl.set_config(&WifiConfig::Station(cfg)).unwrap();
+    if let Err(e) = ctrl.set_config(&WifiConfig::Station(cfg)) {
+        esp_println::println!("[mqtt] WiFi config error: {:?}", e);
+    }
 }
 
 // ── Wi-Fi 扫描 ─────────────────────────────────────────────────────────
@@ -200,11 +207,9 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
             let dns = DnsSocket::new(stack);
             let addrs = dns.query(BROKER_HOST, DnsQueryType::A).await.map_err(|e| {
                 esp_println::println!("[mqtt] DNS error: {:?}", e);
-                ()
             })?;
             let ip = addrs.first().copied().ok_or_else(|| {
                 esp_println::println!("[mqtt] DNS returned empty results for {}", BROKER_HOST);
-                ()
             })?;
             esp_println::println!("[mqtt] DNS: {} -> {}", BROKER_HOST, ip);
             ip
@@ -292,7 +297,7 @@ pub fn topic(suffix: &str) -> HString<64> {
 
 /// 格式化温度或湿度（x10 整数 → "xx.x" 字符串）
 pub fn fmt_x10(val: i32) -> HString<32> {
-    let abs = val.unsigned_abs() as u32;
+    let abs = val.unsigned_abs();
     let int = abs / 10;
     let dec = abs % 10;
     let mut s = HString::new();
