@@ -17,7 +17,7 @@ use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Timer, with_timeout};
 use esp_radio::wifi::scan::ScanConfig;
 use esp_radio::wifi::sta::StationConfig;
-use esp_radio::wifi::{AuthenticationMethod, Config as WifiConfig, Ssid, WifiController};
+use esp_radio::wifi::{AuthenticationMethod, Config as WifiConfig, PowerSaveMode, Ssid, WifiController};
 use heapless::String as HString;
 use minimq::{ConfigBuilder, Publication, QoS, Session};
 use static_cell::StaticCell;
@@ -26,9 +26,9 @@ use crate::MQTT_ALIVE;
 
 // ── 凭据 ───────────────────────────────────────────────────────────────
 const DEVICE_NONCE: &str = "a3f1";
-const WIFI_SSID: &str = "c406_2.4G";
-const WIFI_PASS: &str = "mzyz1033";
-const BROKER_HOST: &str = "10.131.16.166";
+const WIFI_SSID: &str = "genshin";
+const WIFI_PASS: &str = "1145141919810";
+const BROKER_HOST: &str = "192.168.137.1";
 const BROKER_PORT: u16 = 1883;
 
 // ── 发布消息类型 ─────────────────────────────────────────────────────
@@ -173,11 +173,22 @@ pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'st
     let ip = stack.config_v4().unwrap().address.address();
     esp_println::println!("[wifi] ready, IP: {}", ip);
 
+    // ── 降低射频功耗 ─────────────────────────────────────────
+    // PowerSaveMode::Maximum → modem 在 DTIM 间隔休眠, 大幅省电
+    // set_max_tx_power(56)   → ~14 dBm (默认 84 ≈ 21 dBm), 降低发热
+    // AP 通常在附近, 低功率不影响连接
+    if controller.set_power_saving(PowerSaveMode::Maximum).is_ok() {
+        esp_println::println!("[wifi] power saving enabled (Maximum)");
+    }
+    if controller.set_max_tx_power(56).is_ok() {
+        esp_println::println!("[wifi] TX power set to ~14 dBm");
+    }
+
     let client_id = alloc::format!("lightgate-{}", DEVICE_NONCE);
 
     // ── 连接监控 + MQTT 循环 ──────────────────────────────────────
     loop {
-        MQTT_ALIVE.store(true, Ordering::Relaxed);
+        MQTT_ALIVE.fetch_add(1, Ordering::Relaxed);
 
         if !controller.is_connected() {
             esp_println::println!("[wifi] DISCONNECTED, reconnecting...");
@@ -259,7 +270,7 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
     // ── Actor 循环 ─────────────────────────────────────────────
     // 每 100ms tick 一次：drive() 维持 keepalive → 检查信箱
     loop {
-        MQTT_ALIVE.store(true, Ordering::Relaxed);
+        MQTT_ALIVE.fetch_add(1, Ordering::Relaxed);
 
         // drive() 非阻塞推进会话（发 ping 维持 keepalive）
         if let Err(e) = mqtt.drive().await {

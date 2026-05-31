@@ -34,9 +34,9 @@ pub mod colors {
     use super::Rgb;
 
     pub const OFF:   Rgb = Rgb::new(0,   0,   0);
-    pub const RED:   Rgb = Rgb::new(128, 0,   0);
+    pub const RED:   Rgb = Rgb::new(64,  0,   0);
     pub const GREEN: Rgb = Rgb::new(0,   20,  0);
-    pub const BLUE:  Rgb = Rgb::new(0,   0,   128);
+    pub const BLUE:  Rgb = Rgb::new(0,   0,   64);
 }
 
 // ── LRU 缓存 ────────────────────────────────────────────────────────────

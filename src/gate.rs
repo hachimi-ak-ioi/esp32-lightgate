@@ -124,7 +124,7 @@ impl LightGate {
         esp_println::println!("[gate-{}] started.", gate_id);
 
         loop {
-            GATE_ALIVE.store(true, Ordering::Relaxed);
+            GATE_ALIVE.fetch_add(1, Ordering::Relaxed);
 
             // ── 物体进入 ──
             let Some(t_enter) = self.wait_enter().await else { continue; };
@@ -144,7 +144,7 @@ impl LightGate {
             }
 
             // 展示结果色，然后恢复待测
-            Timer::after(Duration::from_millis(200)).await;
+            Timer::after(Duration::from_millis(50)).await;
             led_mailbox
                 .send(LedCommand::GateState(gate_id, GateState::Idle))
                 .await;
