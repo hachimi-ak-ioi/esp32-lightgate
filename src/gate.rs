@@ -1,11 +1,15 @@
 //! 光电门核心：门状态 + 采样逻辑
 
+use core::sync::atomic::Ordering;
+
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use esp_hal::gpio::Input;
 
-/// 边沿等待超时：10 秒无物体通过则复位（防永久挂死）
+use crate::GATE_ALIVE;
+
+/// 边沿等待超时：10 秒无物体通过则重试（须 << MWDT 25s 超时）
 const EDGE_TIMEOUT: Duration = Duration::from_secs(10);
 /// 边沿去噪延时（微秒）：等待电平稳定后再记录时间戳
 const EDGE_DEBOUNCE_US: u64 = 50;
@@ -120,6 +124,8 @@ impl LightGate {
         esp_println::println!("[gate-{}] started.", gate_id);
 
         loop {
+            GATE_ALIVE.store(true, Ordering::Relaxed);
+
             // ── 物体进入 ──
             let Some(t_enter) = self.wait_enter().await else { continue; };
             led_mailbox

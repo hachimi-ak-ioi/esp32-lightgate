@@ -7,6 +7,7 @@ extern crate alloc;
 use alloc::string::String;
 
 use core::str::FromStr;
+use core::sync::atomic::Ordering;
 
 use embassy_net::dns::{DnsQueryType, DnsSocket};
 use embassy_net::tcp::TcpSocket;
@@ -20,6 +21,8 @@ use esp_radio::wifi::{AuthenticationMethod, Config as WifiConfig, Ssid, WifiCont
 use heapless::String as HString;
 use minimq::{ConfigBuilder, Publication, QoS, Session};
 use static_cell::StaticCell;
+
+use crate::MQTT_ALIVE;
 
 // ── 凭据 ───────────────────────────────────────────────────────────────
 const DEVICE_NONCE: &str = "a3f1";
@@ -174,6 +177,8 @@ pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'st
 
     // ── 连接监控 + MQTT 循环 ──────────────────────────────────────
     loop {
+        MQTT_ALIVE.store(true, Ordering::Relaxed);
+
         if !controller.is_connected() {
             esp_println::println!("[wifi] DISCONNECTED, reconnecting...");
             wifi_connect_and_wait(&mut controller).await;
@@ -186,8 +191,8 @@ pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'st
         }
 
         if let Err(()) = mqtt_actor(stack, &client_id).await {
-            esp_println::println!("[mqtt] actor ended, reconnecting in 8s...");
-            Timer::after(Duration::from_secs(8)).await;
+            esp_println::println!("[mqtt] actor ended, reconnecting in 3s...");
+            Timer::after(Duration::from_secs(3)).await;
         }
     }
 }
@@ -254,6 +259,8 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
     // ── Actor 循环 ─────────────────────────────────────────────
     // 每 100ms tick 一次：drive() 维持 keepalive → 检查信箱
     loop {
+        MQTT_ALIVE.store(true, Ordering::Relaxed);
+
         // drive() 非阻塞推进会话（发 ping 维持 keepalive）
         if let Err(e) = mqtt.drive().await {
             esp_println::println!("[mqtt] session error: {:?}", e);

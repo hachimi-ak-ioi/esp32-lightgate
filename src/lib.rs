@@ -24,8 +24,25 @@
 //!     │                                                    └──→ MQTT Broker
 //!     └──LED_MAILBOX──→ led_task
 //! ```
+//!
+//! ## Watchdog Supervisor
+//!
+//! SYSTIMER Alarm0 周期性 ISR (500ms) 检查各 task 的 AtomicBool 心跳。
+//! 全部存活 → 喂 MWDT (25s) + RWDT (40s)。任一 task 卡死 → 不喂狗 → MWDT 复位。
+//! RWDT 使用独立 RTC 时钟，MWDT ISR 本身挂了 → RWDT 兜底复位。
 
 #![no_std]
+
+use core::sync::atomic::AtomicBool;
+
+/// gate_task 心跳标志（ISR 中读取，每 500ms 至少更新一次）
+pub static GATE_ALIVE: AtomicBool = AtomicBool::new(true);
+/// mqtt_task 心跳标志
+pub static MQTT_ALIVE: AtomicBool = AtomicBool::new(true);
+/// dht22_task 心跳标志
+pub static DHT22_ALIVE: AtomicBool = AtomicBool::new(true);
+/// speed_actor 心跳标志
+pub static SPEED_ALIVE: AtomicBool = AtomicBool::new(true);
 
 pub mod dht22;
 pub mod gate;
