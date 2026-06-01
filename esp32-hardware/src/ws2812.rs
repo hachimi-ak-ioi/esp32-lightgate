@@ -11,7 +11,7 @@ const PULSE_COUNT: usize = BITS + 1;
 const T0H: u16 = 28;
 const T0L: u16 = 64;
 const T1H: u16 = 56;
-const T1L: u16 = 48;
+const T1L: u16 = 36;  // 450ns，WS2812 规格 300-600ns，原来的 48(600ns) 紧贴上限
 
 // ── 颜色 ───────────────────────────────────────────────────────────────
 
@@ -35,7 +35,7 @@ pub mod colors {
 
     pub const OFF:   Rgb = Rgb::new(0,   0,   0);
     pub const RED:   Rgb = Rgb::new(64,  0,   0);
-    pub const GREEN: Rgb = Rgb::new(0,   20,  0);
+    pub const GREEN: Rgb = Rgb::new(0,   64,  0);
     pub const BLUE:  Rgb = Rgb::new(0,   0,   64);
 }
 

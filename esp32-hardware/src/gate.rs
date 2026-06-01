@@ -11,8 +11,14 @@ use crate::GATE_ALIVE;
 
 /// 边沿等待超时：10 秒无物体通过则重试（须 << MWDT 25s 超时）
 const EDGE_TIMEOUT: Duration = Duration::from_secs(10);
-/// 边沿去噪延时（微秒）：等待电平稳定后再记录时间戳
-const EDGE_DEBOUNCE_US: u64 = 50;
+/// 边沿去噪延时（微秒）：等待电平稳定后再采样验证。
+/// 1cm 物体 @ 3m/s → dt ≈ 3333µs，220µs 约占 6.6%，误差在可接受范围。
+/// 如需要更短的物体 / 更高速度，可适当降低此值。
+const EDGE_DEBOUNCE_US: u64 = 220;
+/// 去抖后重读次数：连续 N 次读取均匹配预期电平才算稳定
+const EDGE_CONFIRM_SAMPLES: u32 = 5;
+/// 每次重读间隔（微秒）
+const EDGE_CONFIRM_INTERVAL_US: u64 = 20;
 
 // ── 门状态 ──────────────────────────────────────────────────────────────
 
@@ -85,9 +91,25 @@ impl LightGate {
         match r {
             Ok(()) => {
                 let t = Instant::now();
-                // 短时电平确认去噪
+                // 去噪 + 验证：等待信号稳定后多次采样确认电平未弹回
                 Timer::after(Duration::from_micros(EDGE_DEBOUNCE_US)).await;
-                Some(t)
+
+                let expected_level_high = !expect_falling; // rising → 稳定后应为 HIGH
+                let mut stable = true;
+                for _ in 0..EDGE_CONFIRM_SAMPLES {
+                    if self.sensor.is_high() != expected_level_high {
+                        stable = false;
+                        break;
+                    }
+                    Timer::after(Duration::from_micros(EDGE_CONFIRM_INTERVAL_US)).await;
+                }
+
+                if stable {
+                    Some(t)
+                } else {
+                    esp_println::println!("[gate] edge glitch detected, ignoring");
+                    None
+                }
             }
             Err(_) => {
                 esp_println::println!("[gate] edge wait timeout, resetting...");
@@ -96,7 +118,7 @@ impl LightGate {
         }
     }
 
-    /// 等待物体进入（进入边沿 + 去噪）。
+    /// 等待物体进入（进入边沿 + 去噪 + 验证）。
     pub async fn wait_enter(&mut self) -> Option<Instant> {
         let expect_falling = match self.mode {
             GateMode::Reflective => true,
