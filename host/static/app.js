@@ -130,6 +130,7 @@ function loadRun(filename) {
         cells.forEach(c => { const td = row.insertCell(); td.textContent = c; });
       }
       if (r.result) showFitResult(r.result);
+      document.getElementById('btn-fit').disabled = (r.points.length < 2);
     } else {
       showToast(r.msg || '加载失败', true);
     }
@@ -187,13 +188,13 @@ function updateCalState(gate, lEff, tau) {
   const tauEl = document.getElementById(`cal-tau-${gate}`);
   if (lEl) lEl.textContent = (lEff / 1000).toFixed(2);
   if (tauEl) tauEl.textContent = tau;
+  // 显示两个门的校准状态
+  const g0l = (document.getElementById('cal-l-0')?.textContent || '10.00');
+  const g0t = (document.getElementById('cal-tau-0')?.textContent || '0');
+  const g1l = (document.getElementById('cal-l-1')?.textContent || '10.00');
+  const g1t = (document.getElementById('cal-tau-1')?.textContent || '0');
   document.getElementById('cal-status').textContent =
-    `ESP32 校准: Gate0 L=${(getCalValue(0)/1000).toFixed(2)}mm τ=${getCalValue(1)}ns`;
-}
-
-function getCalValue(idx) {
-  const el = document.getElementById(`cal-l-${idx}`);
-  return el ? parseFloat(el.textContent) * 1000 : 10000;
+    `Gate0: L=${g0l}mm τ=${g0t}ns  Gate1: L=${g1l}mm τ=${g1t}ns`;
 }
 
 function handleInit(msg) {
@@ -257,6 +258,8 @@ function addPendingRow() {
   ];
   cells.forEach(c => { const td = row.insertCell(); td.textContent = c; });
   document.getElementById('point-count').textContent = tbody.rows.length;
+  // 启用拟合按钮
+  document.getElementById('btn-fit').disabled = (tbody.rows.length < 2);
   pendingCaptured = null;
 }
 

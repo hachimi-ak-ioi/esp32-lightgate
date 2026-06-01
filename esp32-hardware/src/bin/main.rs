@@ -137,11 +137,14 @@ extern crate alloc;
 esp_bootloader_esp_idf::esp_app_desc!();
 
 // ── 配置 ────────────────────────────────────────────────────────────────
-const OBJECT_LENGTH_MM: u32 = 10;
 const HEAP_SIZE: usize = 65536; // 64 KB — 含 WiFi 栈 + DHT22 buffer + MQTT 栈
 /// panic 后等待的微秒数（500ms），让 JTAG 日志充分刷出后再复位
 /// 使用 ROM 固化的 ets_delay_us，与 CPU 频率解耦，40/160/240 MHz 下均精确
 const PANIC_DELAY_US: u32 = 2_000_000;
+
+/// Gate topic 后缀（固定值避免运行时 format! 分配）
+const SPEED_TOPIC: [&str; 2] = ["gate0/speed/state", "gate1/speed/state"];
+const DT_TOPIC: [&str; 2] = ["gate0/dt/state", "gate1/dt/state"];
 
 // ── 跨任务队列 ───────────────────────────────────────────────────────────
 
@@ -219,21 +222,22 @@ async fn speed_actor() {
         let calibrated_mm_s = calibration::apply(gate_id, dt_us).await;
 
         // 向 MQTT actor 发送发布请求（满则丢弃，防背压阻塞门检测）
-        // 每路 gate 独立 topic：gate0/speed/state、gate1/speed/state 等
-        let speed_suffix = alloc::format!("gate{gate_id}/speed/state");
+        // 使用预计算常量避免每次 format! 堆分配
+        let speed_suffix = SPEED_TOPIC[gate_id.min(1)];
+        let cal_speed = calibrated_mm_s.try_into().unwrap_or(u32::MAX);
         if MQTT_MAILBOX
             .try_send(MqttPublish {
-                topic: topic(&speed_suffix),
-                payload: fmt_speed(calibrated_mm_s as u32),
+                topic: topic(speed_suffix),
+                payload: fmt_speed(cal_speed),
             })
             .is_err()
         {
             esp_println::println!("[speed] MQTT mailbox full, dropping {speed_suffix}");
         }
-        let dt_suffix = alloc::format!("gate{gate_id}/dt/state");
+        let dt_suffix = DT_TOPIC[gate_id.min(1)];
         if MQTT_MAILBOX
             .try_send(MqttPublish {
-                topic: topic(&dt_suffix),
+                topic: topic(dt_suffix),
                 payload: fmt_dt(dt_us as u32),
             })
             .is_err()
@@ -245,7 +249,7 @@ async fn speed_actor() {
             "[speed gate-{}] dt={} us, calibrated_speed={} m/s",
             gate_id,
             dt_us,
-            fmt_speed(calibrated_mm_s as u32),
+            fmt_speed(cal_speed),
         );
     }
 }
@@ -417,7 +421,7 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(gate_task(1, gate2).expect("[init] spawn gate_task(1) failed"));    spawner.spawn(led_task(ws).expect("[init] spawn led_task failed"));
     spawner.spawn(dht22_task(dht22).expect("[init] spawn dht22_task failed"));
     spawner.spawn(speed_actor().expect("[init] spawn speed_actor failed"));
-    esp_println::println!("[init] All tasks spawned (L={}mm)", OBJECT_LENGTH_MM);
+    esp_println::println!("[init] All tasks spawned (calibration: L_eff=10mm default)");
 
     // ── 所有 task 已启动，开启 WDT 计数 ─────────────────────
     // RWDT 先开（不可关），MWDT 后开

@@ -86,7 +86,9 @@ pub fn load() -> SavedCalibration {
 pub fn save(cal: &SavedCalibration) {
     let path = Path::new(CALIBRATION_FILE);
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).ok();
+        if let Err(e) = fs::create_dir_all(parent) {
+            tracing::warn!("failed to create calibration data dir: {e}");
+        }
     }
     match serde_json::to_string_pretty(cal) {
         Ok(json) => {
@@ -130,12 +132,12 @@ pub fn save_run(gate_id: u8, points: &[CalibrationPoint], result: &FitResult) ->
 
 /// 加载一次历史校准运行
 pub fn load_run(filename: &str) -> Option<RunData> {
-    let path = Path::new(RUNS_DIR).join(filename);
-    // 路径安全检查：不允许 ../ 之类
-    if filename.contains("..") || filename.contains('/') || filename.contains('\\') {
+    // 路径安全检查：必须放 join() 之前
+    if filename.contains("..") || filename.contains('/') || filename.contains('\\') || filename.is_empty() {
         tracing::warn!("rejected unsafe run filename: {filename}");
         return None;
     }
+    let path = Path::new(RUNS_DIR).join(filename);
     match fs::read_to_string(&path) {
         Ok(content) => match serde_json::from_str(&content) {
             Ok(run) => Some(run),

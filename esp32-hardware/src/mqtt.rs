@@ -27,6 +27,12 @@ use crate::MQTT_ALIVE;
 use crate::calibration;
 
 // ── 凭据 ───────────────────────────────────────────────────────────────
+// NOTE: WiFi 凭据和 MQTT broker 地址硬编码，仅适用于局域网受信环境。
+// WiFi 密码和 MQTT 数据均明文传输（无 TLS）。
+// 生产部署应考虑：
+//   - MQTT 端口 8883 + TLS
+//   - MQTT 用户名/密码认证
+//   - Broker ACL 限制 cmd/# 的发布权限
 const DEVICE_NONCE: &str = "a3f1";
 const WIFI_SSID: &str = "genshin";
 const WIFI_PASS: &str = "1145141919810";
@@ -287,10 +293,14 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
         let cal_msg: Option<(HString<64>, HString<64>)> = match mqtt.drive().await {
             Ok(Some(msg)) => {
                 let mut t = HString::<64>::new();
-                t.push_str(msg.topic()).ok();
+                if t.push_str(msg.topic()).is_err() {
+                    esp_println::println!("[mqtt] cmd topic truncated");
+                }
                 let p_str = core::str::from_utf8(msg.payload()).unwrap_or("");
                 let mut p = HString::<64>::new();
-                p.push_str(p_str).ok();
+                if p.push_str(p_str).is_err() {
+                    esp_println::println!("[mqtt] cmd payload truncated");
+                }
                 Some((t, p))
             }
             Ok(None) => None,
@@ -327,12 +337,6 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
 
 // ── 校准命令处理 ─────────────────────────────────────────────────────────
 
-/// topic 尾缀匹配（判断是否为特定命令 topic）
-fn topic_ends_with(topic: &str, suffix: &str) -> bool {
-    topic.len() >= suffix.len()
-        && &topic[topic.len() - suffix.len()..] == suffix
-}
-
 /// 处理来自 broker 的 MQTT 命令（校准设置/查询）
 async fn handle_inbound_publish<IO>(
     mqtt: &mut Session<'_, IO>,
@@ -342,14 +346,14 @@ async fn handle_inbound_publish<IO>(
     IO: minimq::Io,
 {
 
-    if topic_ends_with(topic, "cal/set") {
+    if topic.ends_with("cal/set") {
         // payload: "gate_id,l_eff_um,tau_offset_ns"
         if let Some((gate_id, l_eff_um, tau_offset_ns)) = parse_cal_set(payload) {
             calibration::set(gate_id, l_eff_um, tau_offset_ns).await;
             // ACK: publish 当前校准到 cal/state
             publish_cal_state(mqtt, gate_id).await;
         }
-    } else if topic_ends_with(topic, "cal/get") {
+    } else if topic.ends_with("cal/get") {
         // payload: "0" / "1" / "*"
         let gates: &[usize] = match payload.trim() {
             "0" => &[0],
@@ -383,7 +387,9 @@ where
     let (l_eff_um, tau_offset_ns) = calibration::get(gate_id).await;
 
     let mut payload = HString::<64>::new();
-    write!(&mut payload, "{},{},{}", gate_id, l_eff_um, tau_offset_ns).ok();
+    if write!(&mut payload, "{},{},{}", gate_id, l_eff_um, tau_offset_ns).is_err() {
+        esp_println::println!("[mqtt] cal/state payload truncated");
+    }
 
     let state_topic = topic("cal/state");
     if let Err(e) = mqtt
@@ -409,10 +415,13 @@ where
 /// 拼接完整 topic：`homeassistant/sensor/lightgate-{nonce}/{suffix}`
 pub fn topic(suffix: &str) -> HString<64> {
     let mut t = HString::new();
-    t.push_str("homeassistant/sensor/lightgate-").ok();
-    t.push_str(DEVICE_NONCE).ok();
-    t.push('/').ok();
-    t.push_str(suffix).ok();
+    if t.push_str("homeassistant/sensor/lightgate-").is_err()
+        || t.push_str(DEVICE_NONCE).is_err()
+        || t.push('/').is_err()
+        || t.push_str(suffix).is_err()
+    {
+        esp_println::println!("[mqtt] topic truncated: suffix={}", suffix);
+    }
     t
 }
 

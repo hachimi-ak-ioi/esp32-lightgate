@@ -43,7 +43,10 @@ pub async fn set(gate_id: usize, l_eff_um: i32, tau_offset_ns: i32) {
     let m = match gate_id {
         0 => &CAL_GATE0,
         1 => &CAL_GATE1,
-        _ => return,
+        _ => {
+            esp_println::println!("[cal] invalid gate_id={gate_id}, ignoring");
+            return;
+        }
     };
     let mut p = m.lock().await;
     p.l_eff_um = l_eff_um;
@@ -68,7 +71,8 @@ pub async fn apply(gate_id: usize, dt_us: u64) -> u64 {
     }
 
     // speed_mm_s = l_eff_um * 1_000_000 / dt_real_ns
-    (l_eff_um as u64)
+    // clamp l_eff_um ≥ 0 确保负值不会 as u64 环绕到 u64::MAX
+    (l_eff_um.max(0) as u64)
         .saturating_mul(1_000_000)
         .saturating_div(dt_real_ns as u64)
 }

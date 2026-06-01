@@ -2,6 +2,8 @@ use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, Publish, QoS};
 use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 
+/// 设备标识，必须与 esp32-hardware/src/mqtt.rs 中的 DEVICE_NONCE 保持一致。
+/// 更改时两边同步更新。
 const DEVICE_NONCE: &str = "a3f1";
 
 /// MQTT 事件（从 broker 收到的实时数据）
