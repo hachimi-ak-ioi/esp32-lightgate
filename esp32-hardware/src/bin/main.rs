@@ -7,6 +7,7 @@ use embassy_executor::Spawner;
 use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Timer};
 use esp_radio::wifi::WifiController;
+use lightgate::calibration;
 use lightgate::dht22::Dht22;
 use lightgate::gate::{GateMode, GateState, LedCommand, LedMailbox, LightGate, SpeedQueue};
 use lightgate::mqtt::{
@@ -214,7 +215,8 @@ async fn speed_actor() {
             continue;
         }
 
-        let speed_mm_s = OBJECT_LENGTH_MM as u64 * 1_000_000 / dt_us;
+        // 校准后速度 (mm/s)，使用 (L_eff, τ_offset) 参数
+        let calibrated_mm_s = calibration::apply(gate_id, dt_us).await;
 
         // 向 MQTT actor 发送发布请求（满则丢弃，防背压阻塞门检测）
         // 每路 gate 独立 topic：gate0/speed/state、gate1/speed/state 等
@@ -222,7 +224,7 @@ async fn speed_actor() {
         if MQTT_MAILBOX
             .try_send(MqttPublish {
                 topic: topic(&speed_suffix),
-                payload: fmt_speed(speed_mm_s as u32),
+                payload: fmt_speed(calibrated_mm_s as u32),
             })
             .is_err()
         {
@@ -240,10 +242,10 @@ async fn speed_actor() {
         }
 
         esp_println::println!(
-            "[speed gate-{}] dt={} us, speed={} m/s",
+            "[speed gate-{}] dt={} us, calibrated_speed={} m/s",
             gate_id,
             dt_us,
-            fmt_speed(speed_mm_s as u32),
+            fmt_speed(calibrated_mm_s as u32),
         );
     }
 }

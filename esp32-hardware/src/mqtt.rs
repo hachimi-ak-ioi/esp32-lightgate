@@ -8,6 +8,7 @@ use alloc::string::String;
 
 use core::str::FromStr;
 use core::sync::atomic::Ordering;
+use core::fmt::Write;
 
 use embassy_net::dns::{DnsQueryType, DnsSocket};
 use embassy_net::tcp::TcpSocket;
@@ -19,10 +20,11 @@ use esp_radio::wifi::scan::ScanConfig;
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{AuthenticationMethod, Config as WifiConfig, PowerSaveMode, Ssid, WifiController};
 use heapless::String as HString;
-use minimq::{ConfigBuilder, Publication, QoS, Session};
+use minimq::{ConfigBuilder, Publication, QoS, Session, TopicFilter};
 use static_cell::StaticCell;
 
 use crate::MQTT_ALIVE;
+use crate::calibration;
 
 // ── 凭据 ───────────────────────────────────────────────────────────────
 const DEVICE_NONCE: &str = "a3f1";
@@ -267,15 +269,39 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
     }
     esp_println::println!("[mqtt] MQTT connected");
 
+    // ── 订阅校准命令 ──────────────────────────────────────────
+    let cmd_topic = alloc::format!("homeassistant/sensor/lightgate-{}/cmd/#", DEVICE_NONCE);
+    let cmd_topic_filter = TopicFilter::new(&cmd_topic);
+    if let Err(e) = mqtt.subscribe(&[cmd_topic_filter], &[]).await {
+        esp_println::println!("[mqtt] subscribe cmd error: {:?}", e);
+        return Err(());
+    }
+    esp_println::println!("[mqtt] subscribed to {}", cmd_topic);
+
     // ── Actor 循环 ─────────────────────────────────────────────
-    // 每 100ms tick 一次：drive() 维持 keepalive → 检查信箱
+    // 每 100ms tick 一次：drive() 维持 keepalive + 收校准命令 → 检查信箱
     loop {
         MQTT_ALIVE.fetch_add(1, Ordering::Relaxed);
 
-        // drive() 非阻塞推进会话（发 ping 维持 keepalive）
-        if let Err(e) = mqtt.drive().await {
-            esp_println::println!("[mqtt] session error: {:?}", e);
-            return Err(());
+        // drive() 非阻塞推进会话（发 ping 维持 keepalive，收 inbound publish）
+        let cal_msg: Option<(HString<64>, HString<64>)> = match mqtt.drive().await {
+            Ok(Some(msg)) => {
+                let mut t = HString::<64>::new();
+                t.push_str(msg.topic()).ok();
+                let p_str = core::str::from_utf8(msg.payload()).unwrap_or("");
+                let mut p = HString::<64>::new();
+                p.push_str(p_str).ok();
+                Some((t, p))
+            }
+            Ok(None) => None,
+            Err(e) => {
+                esp_println::println!("[mqtt] session error: {:?}", e);
+                return Err(());
+            }
+        };
+
+        if let Some((ref topic, ref payload)) = cal_msg {
+            handle_inbound_publish(&mut mqtt, topic, payload).await;
         }
 
         // with_timeout 保证即使无消息也能定期回到 drive()
@@ -296,6 +322,85 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
             }
             Err(_) => {} // timeout → 下一轮 loop，drive() 会处理 keepalive
         }
+    }
+}
+
+// ── 校准命令处理 ─────────────────────────────────────────────────────────
+
+/// topic 尾缀匹配（判断是否为特定命令 topic）
+fn topic_ends_with(topic: &str, suffix: &str) -> bool {
+    topic.len() >= suffix.len()
+        && &topic[topic.len() - suffix.len()..] == suffix
+}
+
+/// 处理来自 broker 的 MQTT 命令（校准设置/查询）
+async fn handle_inbound_publish<IO>(
+    mqtt: &mut Session<'_, IO>,
+    topic: &str,
+    payload: &str,
+) where
+    IO: minimq::Io,
+{
+
+    if topic_ends_with(topic, "cal/set") {
+        // payload: "gate_id,l_eff_um,tau_offset_ns"
+        if let Some((gate_id, l_eff_um, tau_offset_ns)) = parse_cal_set(payload) {
+            calibration::set(gate_id, l_eff_um, tau_offset_ns).await;
+            // ACK: publish 当前校准到 cal/state
+            publish_cal_state(mqtt, gate_id).await;
+        }
+    } else if topic_ends_with(topic, "cal/get") {
+        // payload: "0" / "1" / "*"
+        let gates: &[usize] = match payload.trim() {
+            "0" => &[0],
+            "1" => &[1],
+            "*" => &[0, 1],
+            _ => {
+                esp_println::println!("[mqtt] invalid cal/get payload: {}", payload);
+                return;
+            }
+        };
+        for &gid in gates {
+            publish_cal_state(mqtt, gid).await;
+        }
+    }
+}
+
+/// 解析 cal/set payload："gate_id,l_eff_um,tau_offset_ns"
+fn parse_cal_set(payload: &str) -> Option<(usize, i32, i32)> {
+    let mut parts = payload.trim().split(',');
+    let gate_id: usize = parts.next()?.parse().ok()?;
+    let l_eff_um: i32 = parts.next()?.parse().ok()?;
+    let tau_offset_ns: i32 = parts.next()?.parse().ok()?;
+    Some((gate_id, l_eff_um, tau_offset_ns))
+}
+
+/// 发布校准状态到 `cal/state` topic
+async fn publish_cal_state<IO>(mqtt: &mut Session<'_, IO>, gate_id: usize)
+where
+    IO: minimq::Io,
+{
+    let (l_eff_um, tau_offset_ns) = calibration::get(gate_id).await;
+
+    let mut payload = HString::<64>::new();
+    write!(&mut payload, "{},{},{}", gate_id, l_eff_um, tau_offset_ns).ok();
+
+    let state_topic = topic("cal/state");
+    if let Err(e) = mqtt
+        .publish(
+            Publication::new(state_topic.as_str(), payload.as_str())
+                .qos(QoS::AtMostOnce),
+        )
+        .await
+    {
+        esp_println::println!("[mqtt] cal/state publish error: {:?}", e);
+    } else {
+        esp_println::println!(
+            "[mqtt] cal/state: gate{} L={}um tau={}ns",
+            gate_id,
+            l_eff_um,
+            tau_offset_ns,
+        );
     }
 }
 

@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>LightGate 校准引导</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>📐 光电门校准引导</h1>
+    <div class="status-bar">
+      <span id="mqtt-status" class="status-dot status-unknown">MQTT 未知</span>
+      <a href="/" class="btn btn-sm">← 返回仪表盘</a>
+    </div>
+  </header>
+
+  <!-- Step 1: Gate Selection -->
+  <div class="card" id="step-gate">
+    <h2>Step 1: 选择要校准的门</h2>
+    <div class="btn-group">
+      <button class="btn btn-lg" onclick="selectGate(0)">Gate 0 (光电门 A)</button>
+      <button class="btn btn-lg" onclick="selectGate(1)">Gate 1 (光电门 B)</button>
+    </div>
+  </div>
+
+  <!-- Step 2: Data Collection (hidden initially) -->
+  <div class="card" id="step-collect" style="display:none">
+    <h2>Step 2: 采集数据点 <span id="active-gate-label"></span></h2>
+
+    <div class="collect-row">
+      <div class="form-group">
+        <label>下落高度 h (mm)</label>
+        <input type="number" id="h-input" value="200" min="50" max="2000" step="10">
+      </div>
+      <button class="btn btn-primary" id="btn-ready" onclick="readySample()">
+        🎯 就绪 - 等待物体通过
+      </button>
+    </div>
+
+    <div id="live-sample" class="sample-preview" style="display:none">
+      <div class="sample-grid">
+        <div><span class="label">v<sub>meas</sub></span> <span id="sv-meas">--</span> m/s</div>
+        <div><span class="label">v<sub>true</sub> = √(2gh)</span> <span id="sv-true">--</span> m/s</div>
+        <div><span class="label">dt</span> <span id="sv-dt">--</span> μs</div>
+        <div><span class="label">偏差</span> <span id="sv-deviation">--</span></div>
+      </div>
+      <div class="btn-group">
+        <button class="btn btn-success" onclick="confirmSample()">✓ 确认</button>
+        <button class="btn btn-danger" onclick="discardSample()">✗ 丢弃</button>
+      </div>
+    </div>
+
+    <h3>已采集数据点：<span id="point-count">0</span></h3>
+    <table id="points-table">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>h (mm)</th>
+          <th>v<sub>meas</sub> (m/s)</th>
+          <th>v<sub>true</sub> (m/s)</th>
+          <th>dt (μs)</th>
+          <th>残差 (μs)</th>
+        </tr>
+      </thead>
+      <tbody id="points-body"></tbody>
+    </table>
+
+    <button class="btn btn-primary" id="btn-fit" onclick="runFit()" disabled>
+      📊 执行拟合 (≥2点)
+    </button>
+  </div>
+
+  <!-- Step 3: Results (hidden initially) -->
+  <div class="card" id="step-results" style="display:none">
+    <h2>Step 3: 拟合结果</h2>
+    <div class="result-grid">
+      <div class="result-item">
+        <span class="result-label">有效光斑 L<sub>eff</sub></span>
+        <span class="result-value" id="r-leff">--</span>
+        <span class="result-unit">mm</span>
+      </div>
+      <div class="result-item">
+        <span class="result-label">延迟偏移 τ<sub>offset</sub></span>
+        <span class="result-value" id="r-tau">--</span>
+        <span class="result-unit">ns</span>
+      </div>
+      <div class="result-item">
+        <span class="result-label">决定系数 R²</span>
+        <span class="result-value" id="r-rsq">--</span>
+      </div>
+    </div>
+    <div class="chart-wrap">
+      <canvas id="fit-chart"></canvas>
+    </div>
+    <div class="btn-group">
+      <button class="btn btn-success" onclick="pushToESP32()">
+        📤 推送到 ESP32
+      </button>
+      <button class="btn" onclick="saveLocal()">💾 保存到本地</button>
+      <button class="btn" onclick="exportRun()">📥 导出 JSON</button>
+    </div>
+  </div>
+
+  <!-- History -->
+  <div class="card" id="step-history">
+    <h2>历史校准</h2>
+    <div id="run-list"></div>
+  </div>
+</div>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
