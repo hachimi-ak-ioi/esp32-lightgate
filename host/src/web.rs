@@ -22,7 +22,8 @@ struct CalSession {
     active_gate: u8,
     points: Vec<CalibrationPoint>,
     pending_h_mm: Option<f64>,
-    last_raw_dt: [u64; 2],   // 最近接收到的原始 dt 值（MQTT dt/state 主题）
+    last_raw_dt: [(u64, u64); 2],   // (dt_us, sequence) — 避免 stale cache 污染
+    last_raw_seq: u64,               // 单调递增序列号，每个 ready_sample 自增
     last_fit: Option<FitResult>,
     saved: SavedCalibration,
     esp32_cal: [(i32, i32); 2],
@@ -34,7 +35,8 @@ impl CalSession {
             active_gate: 0,
             points: vec![],
             pending_h_mm: None,
-            last_raw_dt: [0, 0],
+            last_raw_dt: [(0, 0), (0, 0)],
+            last_raw_seq: 0,
             last_fit: None,
             saved: storage::load(),
             esp32_cal: [(10000, 0), (10000, 0)],
@@ -154,6 +156,11 @@ async fn api_ready_sample(
     let mut s = state.session.lock().await;
     s.active_gate = req.gate;
     s.pending_h_mm = Some(req.h_mm);
+    // 清除原始 dt 缓存，递增序列号，确保只使用就绪后到达的 dt/state 数据
+    if (req.gate as usize) < s.last_raw_dt.len() {
+        s.last_raw_dt[req.gate as usize] = (0, 0);
+    }
+    s.last_raw_seq += 1;
     state.has_pending.store(true, Ordering::Release);
     (
         axum::http::StatusCode::OK,
@@ -198,22 +205,21 @@ async fn api_discard(state: State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn api_fit(state: State<Arc<AppState>>) -> impl IntoResponse {
-    let mut s = state.session.lock().await;
-    if s.points.len() < 2 {
-        return (
-            axum::http::StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({"ok": false, "msg": "至少需要 2 个数据点"})),
-        );
-    }
+    // M3: 在锁内 clone points，释放锁后计算，避免持锁进行 f64 运算
+    let raw = {
+        let s = state.session.lock().await;
+        if s.points.len() < 2 {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({"ok": false, "msg": "至少需要 2 个数据点"})),
+            );
+        }
+        s.points.iter().map(|p| (p.v_true_ms, p.dt_meas_us)).collect::<Vec<_>>()
+    };
 
-    let raw: Vec<(f64, f64)> = s
-        .points
-        .iter()
-        .map(|p| (p.v_true_ms, p.dt_meas_us))
-        .collect();
     match calibration::fit(&raw) {
         Ok(fit) => {
-            // 避免克隆：先 move 到 last_fit，再读取字段
+            let mut s = state.session.lock().await;
             s.last_fit = Some(fit);
             let fit = s.last_fit.as_ref().unwrap();
             (
@@ -238,6 +244,13 @@ async fn api_push(
     state: State<Arc<AppState>>,
     Json(req): Json<PushReq>,
 ) -> impl IntoResponse {
+    if req.gate > 1 {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": "gate 必须为 0 或 1"})),
+        );
+    }
+
     let cal = {
         let s = state.session.lock().await;
         s.last_fit.as_ref().map(|fit| (fit.l_eff_um.round() as i32, fit.tau_offset_ns.round() as i32))
@@ -262,9 +275,14 @@ async fn api_push(
         })
         .await;
 
-    // 等待 ESP32 ACK（最多 3 秒）
+    // 等待 ESP32 ACK（最多 3 秒，使用绝对截止时间）
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
-        match timeout(std::time::Duration::from_secs(3), rx.recv()).await {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, rx.recv()).await {
             Ok(Ok(MqttEvent::CalibrationState { gate_id, l_eff_um: ack_l, tau_offset_ns: ack_t, .. })) => {
                 if gate_id == req.gate && ack_l == l_eff && ack_t == tau {
                     // 更新 session 中的缓存
@@ -290,9 +308,9 @@ async fn api_push(
     }
 
     (
-        axum::http::StatusCode::GATEWAY_TIMEOUT,
+        axum::http::StatusCode::OK,
         Json(serde_json::json!({
-            "ok": false,
+            "ok": false, "code": "ACK_TIMEOUT",
             "msg": "推送超时，ESP32 未返回 ACK，请重试或检查连接",
         })),
     )
@@ -309,8 +327,13 @@ async fn api_query(
         .await;
 
     let mut matched = Vec::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
     loop {
-        match timeout(std::time::Duration::from_secs(3), rx.recv()).await {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, rx.recv()).await {
             Ok(Ok(MqttEvent::CalibrationState { gate_id, l_eff_um, tau_offset_ns })) => {
                 if req.gate.map(|g| g == gate_id).unwrap_or(true) {
                     matched.push(serde_json::json!({
@@ -330,8 +353,8 @@ async fn api_query(
 
     if matched.is_empty() {
         (
-            axum::http::StatusCode::GATEWAY_TIMEOUT,
-            Json(serde_json::json!({"ok": false, "msg": "查询超时，ESP32 未响应"})),
+            axum::http::StatusCode::OK,
+            Json(serde_json::json!({"ok": false, "code": "ACK_TIMEOUT", "msg": "查询超时，ESP32 未响应"})),
         )
     } else {
         (
@@ -364,8 +387,11 @@ async fn api_save_local(state: State<Arc<AppState>>) -> impl IntoResponse {
 
     match cal_data {
         Some((gate, cal, pts, fit)) => {
-            storage::save(&cal);
             let filename = storage::save_run(gate, &pts, &fit);
+            storage::save(&cal);
+            // C1: 保存后回写 s.saved，确保下次 clone 拿到最新值
+            let mut s = state.session.lock().await;
+            s.saved = cal;
             (
                 axum::http::StatusCode::OK,
                 Json(serde_json::json!({"ok": true, "msg": format!("已保存 (run: {filename})")})),
@@ -408,6 +434,9 @@ async fn api_load_run(
     match storage::load_run(&req.path) {
         Some(run) => {
             let mut s = state.session.lock().await;
+            // H2: 加载前清除待捕获状态，防止残留 MQTT 事件污染新数据
+            s.pending_h_mm = None;
+            state.has_pending.store(false, Ordering::Release);
             s.points = run.data_points;
             s.last_fit = Some(run.result);
             s.active_gate = run.gate;
@@ -441,20 +470,21 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
     let mut event_rx = state.mqtt_events.subscribe();
 
-    // 发送初始状态
-    {
+    // 发送初始状态（先在锁外收集 runs，再在锁内构建 JSON，释放后再发送）
+    let runs = storage::list_runs();
+    let init_msg = {
         let s = state.session.lock().await;
-        let msg = serde_json::json!({
+        serde_json::json!({
             "type": "init",
             "saved_calibration": s.saved,
             "esp32_cal": {
                 "0": {"l_eff_um": s.esp32_cal[0].0, "tau_offset_ns": s.esp32_cal[0].1},
                 "1": {"l_eff_um": s.esp32_cal[1].0, "tau_offset_ns": s.esp32_cal[1].1},
             },
-            "runs": storage::list_runs(),
-        });
-        let _ = ws_tx.send(Message::Text(msg.to_string().into())).await;
-    }
+            "runs": runs,
+        }).to_string()
+    };
+    let _ = ws_tx.send(Message::Text(init_msg.into())).await;
 
     // 连接时自动查询 ESP32 校准状态
     let _ = state
@@ -483,17 +513,17 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                         // 先处理状态更新（不持有 ws_tx 锁）
                         match &e {
                             MqttEvent::Speed { gate_id, speed_ms, dt_us } => {
-                                // dt 事件（speed_ms=0, dt_us>0）：更新缓存
+                                // dt 事件（speed_ms=0, dt_us>0）：更新缓存（带序列号防陈旧）
                                 if *speed_ms < 0.01 && *dt_us > 0 {
                                     let mut s = state.session.lock().await;
                                     if (*gate_id as usize) < s.last_raw_dt.len() {
-                                        s.last_raw_dt[*gate_id as usize] = *dt_us;
+                                        s.last_raw_dt[*gate_id as usize] = (*dt_us, s.last_raw_seq);
                                     }
                                 }
                                 // speed 事件 + 有等待采集：捕获数据点
                                 if *speed_ms > 0.01 && state.has_pending.load(Ordering::Acquire) {
                                     handle_sample_capture(
-                                        *gate_id, *speed_ms, *dt_us, &state.session, &mut ws_tx,
+                                        *gate_id, *speed_ms, &state.session, &state.has_pending, &mut ws_tx,
                                     ).await;
                                 }
                             }
@@ -523,55 +553,75 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
 async fn handle_sample_capture(
     gate_id: u8,
     speed_ms: f64,
-    _dt_us: u64,
     session: &Mutex<CalSession>,
+    has_pending: &AtomicBool,
     ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
 ) {
-    let mut s = session.lock().await;
-    let h_mm = match s.pending_h_mm.take() {
-        Some(h) if gate_id == s.active_gate => h,
-        _ => return,
+    let json = {
+        let mut s = session.lock().await;
+        // C2: 先检查 gate 匹配再 consume，防止锁死
+        if s.pending_h_mm.is_none() || gate_id != s.active_gate {
+            return;
+        }
+        let h_mm = s.pending_h_mm.take().unwrap();
+
+        // 优先使用 MQTT dt/state 主题的原始 dt 值，避免用校准后速度反算
+        let dt_meas_us = if (gate_id as usize) < s.last_raw_dt.len() {
+            let (dt, seq) = s.last_raw_dt[gate_id as usize];
+            if dt > 0 && seq == s.last_raw_seq {
+                dt as f64
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
+
+        // 如果 dt 尚未到达（ESP32 先发 speed/state 再发 dt/state），
+        // 则放弃本次捕获、恢复 pending_h_mm，等待下次 speed 事件重试
+        if dt_meas_us < 0.001 {
+            s.pending_h_mm = Some(h_mm);
+            has_pending.store(true, Ordering::Release);
+            return;
+        }
+
+        // C3: has_pending 在锁内设置，避免竞争
+        has_pending.store(false, Ordering::Release);
+
+        let v_true_ms = calibration::v_true_from_height(h_mm, 9.81);
+        let point = CalibrationPoint {
+            h_mm,
+            v_true_ms,
+            dt_meas_us,
+            v_meas_ms: speed_ms,
+        };
+        s.points.push(point);
+
+        serde_json::json!({
+            "type": "sample_captured",
+            "h_mm": h_mm,
+            "v_meas_ms": speed_ms,
+            "v_true_ms": v_true_ms,
+            "dt_us": dt_meas_us,
+            "count": s.points.len(),
+        }).to_string()
     };
-
-    // 优先使用 MQTT dt/state 主题的原始 dt 值，避免用校准后速度反算
-    let dt_meas_us = if (gate_id as usize) < s.last_raw_dt.len() && s.last_raw_dt[gate_id as usize] > 0 {
-        s.last_raw_dt[gate_id as usize] as f64
-    } else if speed_ms > 0.001 {
-        10000.0 / speed_ms
-    } else {
-        0.0
-    };
-
-    let v_true_ms = calibration::v_true_from_height(h_mm, 9.81);
-
-    let point = CalibrationPoint {
-        h_mm,
-        v_true_ms,
-        dt_meas_us,
-        v_meas_ms: speed_ms,
-    };
-
-    s.points.push(point);
-
-    let json = serde_json::json!({
-        "type": "sample_captured",
-        "h_mm": h_mm,
-        "v_meas_ms": speed_ms,
-        "v_true_ms": v_true_ms,
-        "dt_us": dt_meas_us,
-        "count": s.points.len(),
-    });
-    let _ = ws_tx.send(Message::Text(json.to_string().into())).await;
+    // 锁已释放，发送 WebSocket 消息
+    let _ = ws_tx.send(Message::Text(json.into())).await;
 }
 
 fn mqtt_event_to_json(e: &MqttEvent) -> String {
     match e {
-        MqttEvent::Speed { gate_id, speed_ms, dt_us } => serde_json::json!({
-            "type": "live_speed",
-            "gate": gate_id,
-            "speed_ms": speed_ms,
-            "dt_us": dt_us,
-        }).to_string(),
+        MqttEvent::Speed { gate_id, speed_ms, dt_us } => {
+            // H4: 确保 speed_ms 有限，防 json!() 对 NaN/Inf panic
+            let speed_ms = if speed_ms.is_finite() { *speed_ms } else { 0.0 };
+            serde_json::json!({
+                "type": "live_speed",
+                "gate": gate_id,
+                "speed_ms": speed_ms,
+                "dt_us": dt_us,
+            }).to_string()
+        }
         MqttEvent::Temperature { temp_c } => serde_json::json!({
             "type": "temp", "c": temp_c,
         }).to_string(),

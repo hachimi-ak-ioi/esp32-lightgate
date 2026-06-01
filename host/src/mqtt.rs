@@ -165,49 +165,39 @@ fn handle_publish(p: &Publish, event_tx: &broadcast::Sender<MqttEvent>) {
     if topic.contains("/gate") && topic.ends_with("/speed/state") {
         let gate_id = if topic.contains("gate0") { 0 } else { 1 };
         if let Ok(speed_ms) = payload.parse::<f64>() {
-            // dt 会单独通过 dt/state 发过来
-            let _ = event_tx.send(MqttEvent::Speed {
-                gate_id,
-                speed_ms,
-                dt_us: 0, // 后面 dt/state 会更新
-            });
+            if speed_ms.is_finite() {
+                let _ = event_tx.send(MqttEvent::Speed {
+                    gate_id,
+                    speed_ms,
+                    dt_us: 0,
+                });
+            }
         }
-    }
-
-    // gate0/dt/state 或 gate1/dt/state — 配合 speed 使用
-    if topic.contains("/gate") && topic.ends_with("/dt/state") {
+    } else if topic.contains("/gate") && topic.ends_with("/dt/state") {
         let gate_id = if topic.contains("gate0") { 0 } else { 1 };
         if let Ok(dt_ms) = payload.parse::<f64>() {
-            // dt_us = dt_ms * 1000
-            let dt_us = (dt_ms * 1000.0) as u64;
-            // 注：这里单独发送 dt，但 speed 需要组合。为了简化，
-            // 我们保留 dt 值，让前端通过 v=L/dt 反算 raw speed。
-            // 实际上 speed/state 已经发的是校准后速度了，所以这里
-            // 我们直接用 speed topic 中的值即可。
-            let _ = event_tx.send(MqttEvent::Speed {
-                gate_id,
-                speed_ms: 0.0,
-                dt_us,
-            });
+            if dt_ms.is_finite() && dt_ms >= 0.0 {
+                let dt_us = (dt_ms * 1000.0) as u64;
+                let _ = event_tx.send(MqttEvent::Speed {
+                    gate_id,
+                    speed_ms: 0.0,
+                    dt_us,
+                });
+            }
         }
-    }
-
-    // temp/state
-    if topic.ends_with("/temp/state") {
+    } else if topic.ends_with("/temp/state") {
         if let Ok(temp_c) = payload.parse::<f64>() {
-            let _ = event_tx.send(MqttEvent::Temperature { temp_c });
+            if temp_c.is_finite() {
+                let _ = event_tx.send(MqttEvent::Temperature { temp_c });
+            }
         }
-    }
-
-    // rh/state
-    if topic.ends_with("/rh/state") {
+    } else if topic.ends_with("/rh/state") {
         if let Ok(rh_pct) = payload.parse::<f64>() {
-            let _ = event_tx.send(MqttEvent::Humidity { rh_pct });
+            if rh_pct.is_finite() {
+                let _ = event_tx.send(MqttEvent::Humidity { rh_pct });
+            }
         }
-    }
-
-    // cal/state — ESP32 ACK
-    if topic.ends_with("/cal/state") {
+    } else if topic.ends_with("/cal/state") {
         let parts: Vec<&str> = payload.split(',').collect();
         if parts.len() == 3 {
             if let (Ok(gate_id), Ok(l_eff_um), Ok(tau_offset_ns)) = (

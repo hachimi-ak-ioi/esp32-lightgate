@@ -46,8 +46,8 @@ header h1 { font-size: 1.5rem; margin-bottom: 8px; }
 .env-value { font-size: 1.5rem; font-weight: bold; color: #7ee787; }
 
 /* Chart (用于校准拟合残差图) */
-.chart-wrap { max-width: 600px; margin: 16px auto; }
-canvas { width: 100%; height: auto; }
+.chart-wrap { max-width: 600px; min-height: 320px; margin: 16px auto; }
+canvas { width: 100%; height: auto; display: block; }
 
 /* Buttons */
 .btn {
@@ -95,7 +95,3 @@ td { color: #c9d1d9; font-variant-numeric: tabular-nums; }
 
 /* History */
 #run-list { display: flex; gap: 8px; flex-wrap: wrap; }
-
-/* Misc */
-.hidden { display: none; }
-.text-muted { color: #8b949e; font-size: 0.8rem; }

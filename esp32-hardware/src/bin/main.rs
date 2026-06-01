@@ -26,6 +26,8 @@ use esp_hal::rmt::{
 };
 use esp_hal::rtc_cntl::{Rtc, RwdtStage, RwdtStageAction};
 use esp_hal::time::Rate;
+// 别名解决与 embassy_time::Timer 的名称冲突；仅用于 trait 方法解析
+// （HW 定时器 .load_value() 等方法需要此 trait 在作用域内）
 use esp_hal::timer::Timer as HalTimer;
 use esp_hal::timer::systimer::{SystemTimer, Unit};
 use esp_hal::timer::timg::{MwdtStage, TimerGroup};
@@ -223,6 +225,17 @@ async fn speed_actor() {
 
         // 向 MQTT actor 发送发布请求（满则丢弃，防背压阻塞门检测）
         // 使用预计算常量避免每次 format! 堆分配
+        // ⚠️ 先发 dt/state，再发 speed/state，确保 host 端捕获时 dt 缓存已就绪
+        let dt_suffix = DT_TOPIC[gate_id.min(1)];
+        if MQTT_MAILBOX
+            .try_send(MqttPublish {
+                topic: topic(dt_suffix),
+                payload: fmt_dt(dt_us as u32),
+            })
+            .is_err()
+        {
+            esp_println::println!("[speed] MQTT mailbox full, dropping {dt_suffix}");
+        }
         let speed_suffix = SPEED_TOPIC[gate_id.min(1)];
         let cal_speed = calibrated_mm_s.try_into().unwrap_or(u32::MAX);
         if MQTT_MAILBOX
@@ -233,16 +246,6 @@ async fn speed_actor() {
             .is_err()
         {
             esp_println::println!("[speed] MQTT mailbox full, dropping {speed_suffix}");
-        }
-        let dt_suffix = DT_TOPIC[gate_id.min(1)];
-        if MQTT_MAILBOX
-            .try_send(MqttPublish {
-                topic: topic(dt_suffix),
-                payload: fmt_dt(dt_us as u32),
-            })
-            .is_err()
-        {
-            esp_println::println!("[speed] MQTT mailbox full, dropping {dt_suffix}");
         }
 
         esp_println::println!(

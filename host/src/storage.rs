@@ -6,6 +6,7 @@ use std::path::Path;
 use crate::calibration::{CalibrationPoint, FitResult};
 
 const CALIBRATION_FILE: &str = "data/calibration.json";
+const CALIBRATION_BAK: &str = "data/calibration.json.bak";
 const RUNS_DIR: &str = "data/runs";
 
 /// 门校准参数
@@ -26,25 +27,9 @@ pub struct SavedCalibration {
 impl Default for SavedCalibration {
     fn default() -> Self {
         let mut gates = HashMap::new();
-        gates.insert(
-            0,
-            GateParams {
-                l_eff_um: 10000,
-                tau_offset_ns: 0,
-            },
-        );
-        gates.insert(
-            1,
-            GateParams {
-                l_eff_um: 10000,
-                tau_offset_ns: 0,
-            },
-        );
-        Self {
-            version: 1,
-            gates,
-            last_updated: String::new(),
-        }
+        gates.insert(0, GateParams { l_eff_um: 10000, tau_offset_ns: 0 });
+        gates.insert(1, GateParams { l_eff_um: 10000, tau_offset_ns: 0 });
+        Self { version: 1, gates, last_updated: String::new() }
     }
 }
 
@@ -57,32 +42,62 @@ pub struct RunData {
     pub result: FitResult,
 }
 
-/// 加载本地校准存档，若文件不存在则返回默认值
+/// 加载本地校准存档，若文件损坏则尝试 .bak，再失败则返回默认值
 pub fn load() -> SavedCalibration {
     let path = Path::new(CALIBRATION_FILE);
     if !path.exists() {
         tracing::info!("calibration.json not found, using defaults");
         return SavedCalibration::default();
     }
-    match fs::read_to_string(path) {
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!("failed to read calibration.json: {e}, trying .bak");
+            return load_bak();
+        }
+    };
+    match serde_json::from_str(&content) {
+        Ok(cal) => {
+            // 成功加载后创建备份
+            let _ = fs::write(CALIBRATION_BAK, &content);
+            tracing::info!("loaded calibration.json");
+            cal
+        }
+        Err(e) => {
+            tracing::warn!("failed to parse calibration.json: {e}, trying .bak");
+            load_bak()
+        }
+    }
+}
+
+/// 尝试从 .bak 文件恢复
+fn load_bak() -> SavedCalibration {
+    let bak = Path::new(CALIBRATION_BAK);
+    if !bak.exists() {
+        tracing::warn!("no .bak file, using defaults");
+        return SavedCalibration::default();
+    }
+    match fs::read_to_string(bak) {
         Ok(content) => match serde_json::from_str(&content) {
             Ok(cal) => {
-                tracing::info!("loaded calibration.json");
+                // 恢复成功 → 写回主文件
+                let _ = fs::write(CALIBRATION_FILE, &content);
+                tracing::info!("recovered calibration.json from .bak");
                 cal
             }
-            Err(e) => {
-                tracing::warn!("failed to parse calibration.json: {e}, using defaults");
+            Err(_) => {
+                tracing::warn!("failed to parse .bak, using defaults");
                 SavedCalibration::default()
             }
         },
-        Err(e) => {
-            tracing::warn!("failed to read calibration.json: {e}, using defaults");
+        Err(_) => {
+            tracing::warn!("failed to read .bak, using defaults");
             SavedCalibration::default()
         }
     }
 }
 
-/// 保存校准存档到本地文件
+/// 原子写入 calibration.json（.tmp → rename），确保掉电不截断
 pub fn save(cal: &SavedCalibration) {
     let path = Path::new(CALIBRATION_FILE);
     if let Some(parent) = path.parent() {
@@ -92,8 +107,14 @@ pub fn save(cal: &SavedCalibration) {
     }
     match serde_json::to_string_pretty(cal) {
         Ok(json) => {
-            if let Err(e) = fs::write(path, json) {
-                tracing::error!("failed to write calibration.json: {e}");
+            // 先写入 .tmp，再 rename（POSIX 原子操作）
+            let tmp = path.with_extension("json.tmp");
+            if let Err(e) = fs::write(&tmp, &json) {
+                tracing::error!("failed to write calibration.json.tmp: {e}");
+                return;
+            }
+            if let Err(e) = fs::rename(&tmp, path) {
+                tracing::error!("failed to rename tmp to calibration.json: {e}");
             } else {
                 tracing::info!("saved calibration.json");
             }
@@ -115,7 +136,9 @@ pub fn save_run(gate_id: u8, points: &[CalibrationPoint], result: &FitResult) ->
         result: result.clone(),
     };
 
-    fs::create_dir_all(RUNS_DIR).ok();
+    if let Err(e) = fs::create_dir_all(RUNS_DIR) {
+        tracing::warn!("failed to create runs dir: {e}");
+    }
     match serde_json::to_string_pretty(&run) {
         Ok(json) => {
             if let Err(e) = fs::write(&path, json) {
@@ -132,7 +155,6 @@ pub fn save_run(gate_id: u8, points: &[CalibrationPoint], result: &FitResult) ->
 
 /// 加载一次历史校准运行
 pub fn load_run(filename: &str) -> Option<RunData> {
-    // 路径安全检查：必须放 join() 之前
     if filename.contains("..") || filename.contains('/') || filename.contains('\\') || filename.is_empty() {
         tracing::warn!("rejected unsafe run filename: {filename}");
         return None;
@@ -153,7 +175,7 @@ pub fn load_run(filename: &str) -> Option<RunData> {
     }
 }
 
-/// 列出所有历史校准 run 文件名
+/// 列出所有历史校准 run 文件名（仅文件）
 pub fn list_runs() -> Vec<String> {
     let dir = Path::new(RUNS_DIR);
     if !dir.exists() {
@@ -162,11 +184,12 @@ pub fn list_runs() -> Vec<String> {
     let mut names: Vec<String> = match fs::read_dir(dir) {
         Ok(entries) => entries
             .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
             .filter_map(|e| e.file_name().into_string().ok())
             .filter(|n| n.ends_with(".json"))
             .collect(),
         Err(_) => vec![],
     };
-    names.sort_by(|a, b| b.cmp(a)); // 最新在前
+    names.sort_by(|a, b| b.cmp(a));
     names
 }

@@ -47,7 +47,7 @@ pub struct MqttPublish {
     pub payload: HString<32>,
 }
 
-/// MQTT actor 信箱。容量 8，满了会阻塞发送方。
+/// MQTT actor 信箱。容量 8，满了会丢弃新消息（所有发送方均使用 try_send）。
 pub static MQTT_MAILBOX: Channel<CriticalSectionRawMutex, MqttPublish, 8> = Channel::new();
 
 // ── 网络栈初始化 ──────────────────────────────────────────────────────
@@ -276,13 +276,13 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
     esp_println::println!("[mqtt] MQTT connected");
 
     // ── 订阅校准命令 ──────────────────────────────────────────
-    let cmd_topic = alloc::format!("homeassistant/sensor/lightgate-{}/cmd/#", DEVICE_NONCE);
-    let cmd_topic_filter = TopicFilter::new(&cmd_topic);
+    let cmd_topic = topic("cmd/#");
+    let cmd_topic_filter = TopicFilter::new(cmd_topic.as_str());
     if let Err(e) = mqtt.subscribe(&[cmd_topic_filter], &[]).await {
         esp_println::println!("[mqtt] subscribe cmd error: {:?}", e);
         return Err(());
     }
-    esp_println::println!("[mqtt] subscribed to {}", cmd_topic);
+    esp_println::println!("[mqtt] subscribed to {}", cmd_topic.as_str());
 
     // ── Actor 循环 ─────────────────────────────────────────────
     // 每 100ms tick 一次：drive() 维持 keepalive + 收校准命令 → 检查信箱

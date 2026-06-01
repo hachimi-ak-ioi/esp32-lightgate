@@ -7,7 +7,6 @@ const wsUrl = `${wsProto}//${location.host}/ws`;
 
 let ws = null;
 let reconnectTimer = null;
-let lastFit = null;
 
 function connectWS() {
   if (ws && ws.readyState === WebSocket.OPEN) return;
@@ -16,6 +15,7 @@ function connectWS() {
   ws.onclose = () => {
     console.log('WS closed');
     setMqttStatus('disconnected');
+    if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(connectWS, 3000);
   };
   ws.onerror = (e) => console.error('WS error', e);
@@ -60,6 +60,8 @@ async function confirmSample() {
     hideLiveSample();
     addPendingRow();
     document.getElementById('point-count').textContent = r.count;
+  } else {
+    showToast(r.msg || '确认失败', true);
   }
 }
 
@@ -68,6 +70,8 @@ async function discardSample() {
   if (r.ok) {
     hideLiveSample();
     document.getElementById('point-count').textContent = r.count;
+  } else {
+    showToast(r.msg || '丢弃失败', true);
   }
 }
 
@@ -81,7 +85,7 @@ async function runFit() {
 }
 
 async function pushToESP32() {
-  if (selectedGate === null) return;
+  if (selectedGate === null) { showToast('请先选择要校准的门', true); return; }
   const r = await api('/api/cal/push', { gate: selectedGate });
   showToast(r.ok ? r.msg : (r.msg || '推送失败'), !r.ok);
 }
@@ -93,7 +97,11 @@ async function saveLocal() {
 
 async function exportRun() {
   const r = await api('/api/cal/export');
-  if (r.ok) showToast(`已导出 ${r.msg}`);
+  if (r.ok) {
+    showToast(`已导出 ${r.msg}`);
+  } else {
+    showToast(r.msg || '导出失败', true);
+  }
 }
 
 function queryESP32() {
@@ -139,6 +147,10 @@ function loadRun(filename) {
 
 // ── 消息处理（仅来自 WebSocket 推送） ──────────────────────────────────
 function handleMessage(msg) {
+  if (!msg || typeof msg !== 'object' || !msg.type) {
+    console.warn('WS received invalid message', msg);
+    return;
+  }
   switch (msg.type) {
     case 'init':
       handleInit(msg);
@@ -327,18 +339,30 @@ function showFitResult(r) {
     fitChart.data.datasets[1].data = linePoints;
     fitChart.update();
   }
-
-  lastFit = r;
 }
 
 // ── Toast ─────────────────────────────────────────────────────────────
+const MAX_TOASTS = 5;
+
 function showToast(msg, isError) {
+  const container = document.getElementById('toast-container') || (() => {
+    const c = document.createElement('div');
+    c.id = 'toast-container';
+    c.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:9999;display:flex;flex-direction:column;gap:8px;';
+    document.body.appendChild(c);
+    return c;
+  })();
+
+  // Remove oldest if at cap
+  while (container.children.length >= MAX_TOASTS) {
+    container.firstChild.remove();
+  }
+
   const el = document.createElement('div');
   el.textContent = msg;
-  el.style.cssText = `position:fixed;bottom:20px;right:20px;padding:12px 20px;border-radius:6px;
-    z-index:9999;font-size:0.9rem;max-width:400px;
+  el.style.cssText = `padding:12px 20px;border-radius:6px;font-size:0.9rem;max-width:400px;
     background:${isError?'#b62324':'#238636'};color:#fff;border:1px solid ${isError?'#da3633':'#2ea043'}`;
-  document.body.appendChild(el);
+  container.appendChild(el);
   setTimeout(() => el.remove(), 4000);
 }
 

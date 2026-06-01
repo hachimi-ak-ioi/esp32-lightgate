@@ -27,8 +27,12 @@ async fn main() {
 
     let app = web::router(event_tx, cmd_tx);
 
-    let listener = tokio::net::TcpListener::bind(&listen_addr).await.unwrap();
+    let listener = tokio::net::TcpListener::bind(&listen_addr)
+        .await
+        .expect("failed to bind LISTEN_ADDR address");
     tracing::info!("listening on {listen_addr}");
 
-    axum::serve(listener, app).await.unwrap();
+    axum::serve(listener, app)
+        .await
+        .expect("axum serve failed");
 }

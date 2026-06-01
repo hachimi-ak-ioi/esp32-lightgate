@@ -7,7 +7,7 @@ edition = "2024"
 axum = { version = "0.8", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
 rumqttc = { version = "0.24", default-features = false }
-serde = { version = "=1.0.197", features = ["derive"] }
+serde = { version = "=1.0.197", features = ["derive"] }  # pinned: 1.0.198+ bumped proc-macro2 to ≥1.0.79 (higher MSRV); keep pinned for reproducible builds across CI/toolchains
 serde_json = "1"
 tower-http = { version = "0.6", features = ["fs"] }
 tracing = "0.1"
