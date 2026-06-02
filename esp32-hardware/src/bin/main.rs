@@ -11,10 +11,11 @@ use lightgate::calibration;
 use lightgate::dht22::Dht22;
 use lightgate::gate::{GateMode, GateState, LedCommand, LedMailbox, LightGate, SpeedQueue};
 use lightgate::mqtt::{
-    MQTT_MAILBOX, MqttPublish, fmt_dt, fmt_speed, fmt_x10, init_stack, mqtt_task, net_task, topic,
+    MQTT_MAILBOX, MqttPublish, fmt_dt, fmt_speed, fmt_x10, format_speed_dt, init_stack,
+    mqtt_task, net_task, topic,
 };
 use lightgate::ws2812::Ws2812;
-use lightgate::ws2812::colors::{BLUE, GREEN, RED};
+use lightgate::ws2812::colors::{BLUE, GREEN, OFF, RED};
 
 use esp_hal::gpio::{Input, InputConfig, Level, Pull};
 use esp_hal::handler;
@@ -31,7 +32,7 @@ use esp_hal::time::Rate;
 use esp_hal::timer::Timer as HalTimer;
 use esp_hal::timer::systimer::{SystemTimer, Unit};
 use esp_hal::timer::timg::{MwdtStage, TimerGroup};
-use esp_hal::{Async, clock::CpuClock};
+use esp_hal::Async;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use lightgate::{DHT22_ALIVE, GATE_ALIVE, MQTT_ALIVE};
@@ -173,6 +174,9 @@ async fn led_task(mut ws: Ws2812) {
     let mut gate_states = [GateState::Idle; MAX_GATES];
     let mut last_color = None;
 
+    // 启动先灭灯，等 WiFi 连接稳定（~5s）后再亮，降低瞬时功耗
+    ws.write(OFF).await;
+    Timer::after(Duration::from_secs(5)).await;
     ws.write(GREEN).await;
 
     loop {
@@ -223,25 +227,23 @@ async fn speed_actor() {
         // 校准后速度 (mm/s)，使用 (L_eff, τ_offset) 参数
         let calibrated_mm_s = calibration::apply(gate_id, dt_us).await;
 
-        // 向 MQTT actor 发送发布请求（满则丢弃，防背压阻塞门检测）
-        // 使用预计算常量避免每次 format! 堆分配
-        // ⚠️ 先发 dt/state，再发 speed/state，确保 host 端捕获时 dt 缓存已就绪
-        let dt_suffix = DT_TOPIC[gate_id.min(1)];
-        if MQTT_MAILBOX
-            .try_send(MqttPublish {
-                topic: topic(dt_suffix),
-                payload: fmt_dt(dt_us as u32),
-            })
-            .is_err()
-        {
-            esp_println::println!("[speed] MQTT mailbox full, dropping {dt_suffix}");
-        }
-        let speed_suffix = SPEED_TOPIC[gate_id.min(1)];
+        // dt 与 speed 合并为一个 MQTT 消息发送，避免跨 topic 交错配对。
+        // 保留 dt/state topic 提供向后兼容性，speed/state 携带组合 payload。
         let cal_speed = calibrated_mm_s.try_into().unwrap_or(u32::MAX);
+        let speed_suffix = SPEED_TOPIC[gate_id.min(1)];
+
+        // 发送 dt/state（向后兼容，host 可据此缓存原始 dt）
+        let dt_suffix = DT_TOPIC[gate_id.min(1)];
+        let _ = MQTT_MAILBOX.try_send(MqttPublish {
+            topic: topic(dt_suffix),
+            payload: fmt_dt(dt_us as u32),
+        });
+
+        // 发送 speed/state + dt（组合格式: "speed dt"）
         if MQTT_MAILBOX
             .try_send(MqttPublish {
                 topic: topic(speed_suffix),
-                payload: fmt_speed(cal_speed),
+                payload: format_speed_dt(cal_speed, dt_us as u32),
             })
             .is_err()
         {
@@ -313,7 +315,8 @@ async fn dht22_task(mut sensor: Dht22) {
 async fn main(spawner: Spawner) -> ! {
     esp_println::println!("[init] Booting lightgate...");
 
-    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
+    // 使用默认 80 MHz（而非 CpuClock::max() 的 160MHz），降低功耗避免 USB 500mA 供电不足
+    let config = esp_hal::Config::default();
     let peripherals = esp_hal::init(config);
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: HEAP_SIZE);
 

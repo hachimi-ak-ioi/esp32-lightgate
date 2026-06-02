@@ -150,15 +150,22 @@ impl LightGate {
 
             // ── 物体进入 ──
             let Some(t_enter) = self.wait_enter().await else { continue; };
-            led_mailbox
-                .send(LedCommand::GateState(gate_id, GateState::Blocked))
-                .await;
+            // LED 状态用 try_send，避免信箱满时阻塞 gate 检测导致退出边沿丢失
+            if led_mailbox
+                .try_send(LedCommand::GateState(gate_id, GateState::Blocked))
+                .is_err()
+            {
+                esp_println::println!("[gate-{}] LED mailbox full, dropping Blocked", gate_id);
+            }
 
             // ── 物体离开 ──
             let Some(t_exit) = self.wait_exit().await else { continue; };
-            led_mailbox
-                .send(LedCommand::GateState(gate_id, GateState::JustCompleted))
-                .await;
+            if led_mailbox
+                .try_send(LedCommand::GateState(gate_id, GateState::JustCompleted))
+                .is_err()
+            {
+                esp_println::println!("[gate-{}] LED mailbox full, dropping JustCompleted", gate_id);
+            }
 
             // 推送测速事件（队列满则丢弃，防背压阻塞门检测）
             if speed_queue.try_send((gate_id, t_enter, t_exit)).is_err() {
@@ -167,9 +174,12 @@ impl LightGate {
 
             // 展示结果色，然后恢复待测
             Timer::after(Duration::from_millis(50)).await;
-            led_mailbox
-                .send(LedCommand::GateState(gate_id, GateState::Idle))
-                .await;
+            if led_mailbox
+                .try_send(LedCommand::GateState(gate_id, GateState::Idle))
+                .is_err()
+            {
+                esp_println::println!("[gate-{}] LED mailbox full, dropping Idle", gate_id);
+            }
         }
     }
 }

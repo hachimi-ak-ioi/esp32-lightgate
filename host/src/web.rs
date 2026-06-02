@@ -637,10 +637,11 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                             MqttEvent::Speed { gate_id, speed_ms, dt_us } => {
                                 let g = *gate_id as usize;
                                 let has_pending = state.has_pending.load(Ordering::Acquire);
-                                // dt 事件：仅在 has_pending 且 gate 匹配时缓存（防止旧测量 dt 延迟标新 seq）
-                                if *speed_ms == 0.0 && *dt_us > 0 && g < 2 && has_pending {
+                                // dt 事件 (旧格式): 仅 speed==0 时缓存
+                                // 组合格式 (新): speed>0 且 dt>0 同时到达，直接写入缓存并触发捕获
+                                if *dt_us > 0 && g < 2 {
                                     let mut s = state.session.lock().await;
-                                    if *gate_id == s.active_gate {
+                                    if !has_pending || *gate_id == s.active_gate {
                                         s.last_raw_dt[g] = (*dt_us, s.last_raw_seq[g]);
                                     }
                                 }

@@ -175,11 +175,19 @@ fn handle_publish(p: &Publish, event_tx: &broadcast::Sender<MqttEvent>) {
         } else {
             return;
         };
-        match payload.parse::<f64>() {
-            Ok(speed_ms) if speed_ms.is_finite() => {
-                let _ = event_tx.send(MqttEvent::Speed { gate_id, speed_ms, dt_us: 0 });
-            }
-            _ => tracing::warn!("unparseable speed on gate{gate_id}: '{payload}'"),
+        // 尝试解析组合格式 "speed,dt" (ESP32 firmware 合并 dt+speed)。
+        // 如未包含逗号则回退到仅 speed 的旧格式。
+        let (speed_ms, embedded_dt_us) = if let Some((speed_str, dt_str)) = payload.split_once(',') {
+            let s = speed_str.trim().parse::<f64>().unwrap_or(0.0);
+            let d = dt_str.trim().parse::<f64>().unwrap_or(0.0);
+            (s, if d > 0.0 && d.is_finite() { (d * 1000.0 + 0.5) as u64 } else { 0 })
+        } else {
+            (payload.parse::<f64>().unwrap_or(0.0), 0)
+        };
+        if speed_ms.is_finite() && speed_ms > 0.0 {
+            let _ = event_tx.send(MqttEvent::Speed { gate_id, speed_ms, dt_us: embedded_dt_us });
+        } else {
+            tracing::warn!("unparseable or zero speed on gate{gate_id}: '{payload}'");
         }
     } else if topic.ends_with("/dt/state") {
         let gate_id = if topic.ends_with("gate0/dt/state") {

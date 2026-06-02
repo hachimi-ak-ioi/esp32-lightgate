@@ -77,6 +77,10 @@ pub async fn net_task(mut runner: Runner<'static, esp_radio::wifi::Interface<'st
 // ── WiFi 连接 ──────────────────────────────────────────────────────────
 
 fn wifi_connect(ctrl: &mut WifiController<'_>) {
+    // 连接前预先降低 TX 功率和启用省电，避免射频校准/连接时 21dBm 全功率
+    // 导致 USB 500mA 供电欠压
+    let _ = ctrl.set_max_tx_power(40); // ~10 dBm, 近距离 AP 足够
+    let _ = ctrl.set_power_saving(PowerSaveMode::Maximum);
     esp_println::println!("[mqtt] WiFi connecting...");
     let cfg = StationConfig::default()
         .with_ssid(Ssid::from(WIFI_SSID))
@@ -136,6 +140,7 @@ async fn wifi_scan(ctrl: &mut WifiController<'_>) {
 async fn wifi_connect_and_wait(ctrl: &mut WifiController<'_>) {
     wifi_connect(ctrl);
     loop {
+        crate::MQTT_ALIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         match ctrl.connect_async().await {
             Ok(_) => {
                 esp_println::println!("[wifi] connected");
@@ -154,6 +159,7 @@ async fn wifi_connect_and_wait(ctrl: &mut WifiController<'_>) {
 async fn wait_for_network(stack: &Stack<'_>) {
     esp_println::println!("[wifi] waiting for link...");
     loop {
+        crate::MQTT_ALIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         if stack.is_link_up() {
             esp_println::println!("[wifi] link up");
             break;
@@ -171,6 +177,10 @@ async fn wait_for_network(stack: &Stack<'_>) {
 
 #[embassy_executor::task]
 pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'static>) {
+    // 延迟 WiFi 启动，让其他低功耗外设先初始化完毕，
+    // 避开启动时所有模块同时上电的电流尖峰
+    Timer::after(Duration::from_secs(3)).await;
+
     // ── 扫描附近 AP ──────────────────────────────────────────────
     wifi_scan(&mut controller).await;
 
@@ -181,16 +191,9 @@ pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'st
     let ip = stack.config_v4().unwrap().address.address();
     esp_println::println!("[wifi] ready, IP: {}", ip);
 
-    // ── 降低射频功耗 ─────────────────────────────────────────
-    // PowerSaveMode::Maximum → modem 在 DTIM 间隔休眠, 大幅省电
-    // set_max_tx_power(56)   → ~14 dBm (默认 84 ≈ 21 dBm), 降低发热
-    // AP 通常在附近, 低功率不影响连接
-    if controller.set_power_saving(PowerSaveMode::Maximum).is_ok() {
-        esp_println::println!("[wifi] power saving enabled (Maximum)");
-    }
-    if controller.set_max_tx_power(56).is_ok() {
-        esp_println::println!("[wifi] TX power set to ~14 dBm");
-    }
+    // 进一步降低稳态功耗（连接前已在 wifi_connect 预设 TX=10dBm + PowerSave）
+    let _ = controller.set_max_tx_power(56); // → ~14 dBm
+    let _ = controller.set_power_saving(PowerSaveMode::Maximum);
 
     let client_id = alloc::format!("lightgate-{}", DEVICE_NONCE);
 
@@ -275,36 +278,46 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
     }
     esp_println::println!("[mqtt] MQTT connected");
 
-    // ── 订阅校准命令 ──────────────────────────────────────────
-    let cmd_topic = topic("cmd/#");
-    let cmd_topic_filter = TopicFilter::new(cmd_topic.as_str());
-    if let Err(e) = mqtt.subscribe(&[cmd_topic_filter], &[]).await {
+    // ── 订阅校准命令（精确 topic，minimq 可能不支持 # 通配符） ──
+    let cal_set_topic = topic("cmd/cal/set");
+    let cal_get_topic = topic("cmd/cal/get");
+    let set_filter = TopicFilter::new(cal_set_topic.as_str());
+    let get_filter = TopicFilter::new(cal_get_topic.as_str());
+    if let Err(e) = mqtt.subscribe(&[set_filter, get_filter], &[]).await {
         esp_println::println!("[mqtt] subscribe cmd error: {:?}", e);
         return Err(());
     }
-    esp_println::println!("[mqtt] subscribed to {}", cmd_topic.as_str());
+    esp_println::println!("[mqtt] subscribed to {} and {}", cal_set_topic.as_str(), cal_get_topic.as_str());
 
     // ── Actor 循环 ─────────────────────────────────────────────
     // 每 100ms tick 一次：drive() 维持 keepalive + 收校准命令 → 检查信箱
     loop {
         MQTT_ALIVE.fetch_add(1, Ordering::Relaxed);
 
-        // drive() 非阻塞推进会话（发 ping 维持 keepalive，收 inbound publish）
-        let cal_msg: Option<(HString<64>, HString<64>)> = match mqtt.drive().await {
-            Ok(Some(msg)) => {
+        // poll() 会读 socket 收 inbound 消息（drive() 不读 socket），
+        // 加 200ms 超时交替处理 mailbox 的 outbound publish
+        let cal_msg: Option<(HString<64>, HString<64>)> = match with_timeout(Duration::from_millis(200), mqtt.poll()).await {
+            // poll() 返回 Ok(Some(msg)) — 收到 inbound publish
+            Ok(Ok(Some(msg))) => {
+                let topic_str = msg.topic();
+                let p_str = core::str::from_utf8(msg.payload()).unwrap_or("");
+                esp_println::println!("[mqtt] RECV topic={} payload={}", topic_str, p_str);
                 let mut t = HString::<64>::new();
-                if t.push_str(msg.topic()).is_err() {
+                if t.push_str(topic_str).is_err() {
                     esp_println::println!("[mqtt] cmd topic truncated");
                 }
-                let p_str = core::str::from_utf8(msg.payload()).unwrap_or("");
                 let mut p = HString::<64>::new();
                 if p.push_str(p_str).is_err() {
                     esp_println::println!("[mqtt] cmd payload truncated");
                 }
                 Some((t, p))
             }
-            Ok(None) => None,
-            Err(e) => {
+            // poll() 返回 Ok(None) — 内部进度（keepalive 等），重试
+            Ok(Ok(None)) => None,
+            // poll() 超时 (200ms)
+            Err(_timeout) => None,
+            // poll() 返回 Err — 连接断开
+            Ok(Err(e)) => {
                 esp_println::println!("[mqtt] session error: {:?}", e);
                 return Err(());
             }
@@ -471,6 +484,15 @@ pub fn fmt_dt(dt_us: u32) -> HString<32> {
     s.push(char::from(b'0' + hundreds as u8)).ok();
     s.push(char::from(b'0' + tens as u8)).ok();
     s.push(char::from(b'0' + ones as u8)).ok();
+    s
+}
+
+/// 组合格式化：speed_m_s 和 dt_us → "speed,dt" 单条 MQTT payload
+pub fn format_speed_dt(speed_mm_s: u32, dt_us: u32) -> HString<32> {
+    let mut s = HString::new();
+    s.push_str(fmt_speed(speed_mm_s).as_str()).ok();
+    s.push_str(",").ok();
+    s.push_str(fmt_dt(dt_us).as_str()).ok();
     s
 }
 

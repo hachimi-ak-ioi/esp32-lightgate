@@ -22,5 +22,19 @@ target/
 #.idea/
 
 
-# Ignore .DS_Store file in mac
+# Host runtime data (auto-generated, any location)
+**/data/calibration.json
+**/data/calibration.json.bak
+**/data/runs/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# OS junk
 **/.DS_Store
+Thumbs.db
+
+# Claude Code session
+.claude/
