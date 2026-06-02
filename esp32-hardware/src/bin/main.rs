@@ -429,6 +429,9 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(speed_actor().expect("[init] spawn speed_actor failed"));
     esp_println::println!("[init] All tasks spawned (calibration: L_eff=10mm default)");
 
+    // ── 从 flash 恢复校准参数（如果之前曾通过 MQTT 设置并持久化） ──
+    lightgate::calibration::init_from_flash().await;
+
     // ── 所有 task 已启动，开启 WDT 计数 ─────────────────────
     // RWDT 先开（不可关），MWDT 后开
     rtc.rwdt.enable();

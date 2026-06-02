@@ -3,74 +3,58 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>LightGate 光电门仪表盘</title>
+<title>LightGate</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
 <main class="container">
   <header>
-    <h1>🔦 LightGate 光电门</h1>
+    <h1>LightGate</h1>
     <div class="status-bar">
-      <span id="mqtt-status" class="status-dot status-unknown">MQTT 未知</span>
-      <span id="cal-status">默认校准 (L=10.00mm, τ=0ns)</span>
+      <span id="mqtt-status" class="status-dot status-unknown">连接中</span>
+      <span id="cal-status">L=10.00mm / τ=0ns</span>
     </div>
   </header>
 
   <div class="grid">
-    <!-- Gate 0 -->
     <div class="card gate-card" data-gate="0">
-      <h2>Gate 0 <span class="gate-subtitle">光电门 A</span></h2>
+      <h2>Gate 0 <span class="gate-subtitle">A</span></h2>
       <div class="speed-display">
         <span class="speed-value" id="speed-0">--.--</span>
         <span class="speed-unit">m/s</span>
       </div>
       <div class="gate-info">
-        <span class="label">dt:</span> <span id="dt-0">--</span> μs
-        <span class="label">校准:</span> L=<span id="cal-l-0">10.00</span>mm τ=<span id="cal-tau-0">0</span>ns
+        <span class="label">L</span>=<span id="cal-l-0">10.00</span>
+        <span class="label">τ</span>=<span id="cal-tau-0">0</span>
+        <span class="label">dt</span> <span id="dt-0">--</span>&mu;s
       </div>
     </div>
 
-    <!-- Gate 1 -->
     <div class="card gate-card" data-gate="1">
-      <h2>Gate 1 <span class="gate-subtitle">光电门 B</span></h2>
+      <h2>Gate 1 <span class="gate-subtitle">B</span></h2>
       <div class="speed-display">
         <span class="speed-value" id="speed-1">--.--</span>
         <span class="speed-unit">m/s</span>
       </div>
       <div class="gate-info">
-        <span class="label">dt:</span> <span id="dt-1">--</span> μs
-        <span class="label">校准:</span> L=<span id="cal-l-1">10.00</span>mm τ=<span id="cal-tau-1">0</span>ns
-      </div>
-    </div>
-
-    <!-- Environment -->
-    <div class="card env-card">
-      <h2>🌡️ 环境</h2>
-      <div class="env-grid">
-        <div>
-          <span class="label">温度</span>
-          <span class="env-value" id="temp">--.-</span> °C
-        </div>
-        <div>
-          <span class="label">湿度</span>
-          <span class="env-value" id="rh">--.-</span> %
-        </div>
-      </div>
-    </div>
-
-    <!-- Controls -->
-    <div class="card control-card">
-      <h2>⚙️ 操作</h2>
-      <div class="btn-group">
-        <a href="/calibrate" class="btn btn-primary">📐 校准引导</a>
-        <a href="/momentum" class="btn btn-success">⚖️ 动量守恒实验</a>
-        <button class="btn" onclick="queryESP32()">🔍 查询 ESP32</button>
+        <span class="label">L</span>=<span id="cal-l-1">10.00</span>
+        <span class="label">τ</span>=<span id="cal-tau-1">0</span>
+        <span class="label">dt</span> <span id="dt-1">--</span>&mu;s
       </div>
     </div>
   </div>
 
-</main>
+  <div class="env-bar">
+    <span class="env-item">温度 <span class="env-value temp" id="temp">--.-</span>&deg;C</span>
+    <span class="env-item">湿度 <span class="env-value hum" id="rh">--.-</span>%</span>
+  </div>
 
+  <div class="control-row">
+    <a href="/calibrate">校准</a>
+    <a href="/momentum">动量守恒</a>
+    <button onclick="queryESP32()">查询设备</button>
+  </div>
+</main>
 <script src="/static/app.js"></script>
 </body>
 </html>

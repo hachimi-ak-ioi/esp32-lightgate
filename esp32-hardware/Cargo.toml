@@ -8,24 +8,38 @@ version      = "0.1.0"
 name = "lightgate"
 path = "./src/bin/main.rs"
 
+[features]
+default = ["hw-esp32"]
+hw-esp32 = [
+    "dep:esp-hal",
+    "dep:esp-rtos",
+    "dep:esp-bootloader-esp-idf",
+    "dep:esp-radio",
+    "dep:esp-alloc",
+    "dep:esp-storage",
+]
+mock = []
+
 [dependencies]
-esp-hal = { version = "~1.1.0", features = ["esp32c6", "unstable"] }
+esp-hal = { version = "~1.1.0", features = ["esp32c6", "unstable"], optional = true }
 
 esp-rtos = { version = "0.3.0", features = [
   "embassy",
   "esp-alloc",
   "esp-radio",
   "esp32c6",
-] }
+], optional = true }
 
-esp-bootloader-esp-idf = { version = "0.5.0", features = ["esp32c6"] }
+esp-bootloader-esp-idf = { version = "0.5.0", features = ["esp32c6"], optional = true }
 
-esp-alloc = "0.10.0"
+esp-alloc = { version = "0.10.0", optional = true }
+esp-storage = { version = "0.5.0", features = ["esp32c6", "storage"], default-features = false, optional = true }
+embedded-storage = "0.3.1"
 embassy-executor = { version = "0.10.0", features = [] }
 embassy-time = "0.5.0"
 
 embassy-net = { version = "0.9.1", features = ["dhcpv4", "dns", "medium-ethernet", "tcp", "udp"] }
-esp-radio    = { version = "0.18.0", features = ["esp-alloc", "esp32c6", "unstable", "wifi"] }
+esp-radio    = { version = "0.18.0", features = ["esp-alloc", "esp32c6", "unstable", "wifi"], optional = true }
 
 embassy-sync     = "0.8.0"
 esp-println      = { version = "0.13.0", default-features = false, features = ["critical-section", "colors", "esp32c6", "jtag-serial"] }
@@ -35,6 +49,12 @@ heapless = { version = "0.9.1", default-features = false }
 
 # PAC for direct register access (GPIO trigger before RMT RX)
 esp32c6 = { version = "0.23.2", features = ["critical-section"] }
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+embassy-time = { version = "0.5.0", features = ["std", "generic-queue-16"] }
+futures-executor = "0.3"
 
 # For fine tuning these settings, please refer to https://doc.rust-lang.org/cargo/reference/profiles.html
 [profile.dev]

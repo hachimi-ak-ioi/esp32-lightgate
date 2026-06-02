@@ -1,416 +1,450 @@
-// LightGate 前端逻辑
-// WebSocket（server → client 推送）+ HTTP（client → server RPC）
+// LightGate — app (dashboard + calibration)
 
-// ── WebSocket ──────────────────────────────────────────────────────────
 const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
 const wsUrl = `${wsProto}//${location.host}/ws`;
 
 let ws = null;
 let reconnectTimer = null;
+let reconnectAttempts = 0;
+const MAX_RECONNECT_DELAY = 30000;
 
 function connectWS() {
   if (ws && ws.readyState === WebSocket.OPEN) return;
   ws = new WebSocket(wsUrl);
-  ws.onopen = () => { console.log('WS connected'); setMqttStatus('connected'); };
+  ws.onopen = () => { reconnectAttempts = 0; setMqttStatus('connected'); };
   ws.onclose = () => {
-    console.log('WS closed');
     setMqttStatus('disconnected');
     if (reconnectTimer) clearTimeout(reconnectTimer);
-    reconnectTimer = setTimeout(connectWS, 3000);
+    const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), MAX_RECONNECT_DELAY);
+    reconnectAttempts++;
+    reconnectTimer = setTimeout(connectWS, delay);
   };
-  ws.onerror = (e) => console.error('WS error', e);
+  ws.onerror = () => {};
   ws.onmessage = (e) => {
     try { handleMessage(JSON.parse(e.data)); }
-    catch (err) { console.error('WS parse error', err); }
+    catch (_) {}
   };
 }
 
-// ── HTTP RPC ───────────────────────────────────────────────────────────
-async function api(path, body) {
-  try {
-    const r = await fetch(path, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: body ? JSON.stringify(body) : undefined,
-    });
+function cleanupWS() {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  if (ws) { ws.onclose = null; ws.close(); ws = null; }
+}
+
+function api(path, body) {
+  return fetch(path, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  }).then(async r => {
     if (!r.ok) {
       const text = await r.text().catch(() => '');
-      throw new Error(`HTTP ${r.status}: ${text}`);
+      let msg;
+      try { msg = JSON.parse(text).msg || r.statusText; } catch (_) { msg = text || r.statusText; }
+      throw new Error(msg);
     }
-    return await r.json();
-  } catch (e) {
-    console.error('api error', path, e);
-    return { ok: false, msg: String(e.message || e) };
-  }
+    return r.json();
+  }).catch(e => ({ ok: false, msg: String(e.message || e) }));
 }
 
-async function readySample() {
-  if (selectedGate === null || selectedGate === undefined) {
-    showToast('请先选择光电门', true); return;
-  }
-  const h = parseFloat(document.getElementById('h-input').value);
-  if (!h || h < 10) { showToast('请输入有效高度 (≥10mm)', true); return; }
-  const gate = selectedGate;
-  const r = await api('/api/cal/ready_sample', { gate, h_mm: h });
-  if (r.ok) {
-    document.getElementById('btn-ready').disabled = true;
-    document.getElementById('btn-ready').textContent = '⏳ 等待物体通过...';
-    showToast(`Gate ${gate} 就绪 h=${h}mm`);
-  } else {
-    showToast(r.msg || '请求失败', true);
-  }
-}
+let currentGate = 0;
+let pendingCaptured = null;
+let capturedOnce = false;
+let calFeedbackTimer = null;
+let fitChart = null;
+let dataMode = 'calibrate';
 
-async function confirmSample() {
-  const r = await api('/api/cal/confirm');
-  if (r.ok) {
-    hideLiveSample();
-    addPendingRow();
-    document.getElementById('point-count').textContent = r.count;
-  } else {
-    showToast(r.msg || '确认失败', true);
-  }
-}
-
-async function discardSample() {
-  const r = await api('/api/cal/discard');
-  if (r.ok) {
-    hideLiveSample();
-    document.getElementById('point-count').textContent = r.count;
-  } else {
-    showToast(r.msg || '丢弃失败', true);
-  }
-}
-
-async function runFit() {
-  const r = await api('/api/cal/fit');
-  if (r.ok) {
-    showFitResult(r);
-  } else {
-    showToast(r.msg || '拟合失败', true);
-  }
-}
-
-async function pushToESP32() {
-  if (selectedGate === null) { showToast('请先选择要校准的门', true); return; }
-  const r = await api('/api/cal/push', { gate: selectedGate });
-  showToast(r.ok ? r.msg : (r.msg || '推送失败'), !r.ok);
-}
-
-async function saveLocal() {
-  const r = await api('/api/cal/save_local');
-  showToast(r.ok ? r.msg : (r.msg || '保存失败'), !r.ok);
-}
-
-async function exportRun() {
-  const r = await api('/api/cal/export');
-  if (r.ok) {
-    showToast(`已导出 ${r.msg}`);
-  } else {
-    showToast(r.msg || '导出失败', true);
-  }
-}
-
-function queryESP32() {
-  api('/api/cal/query', { gate: null }).then(r => {
-    if (r.ok) {
-      showToast(`ESP32 校准: ${JSON.stringify(r.calibration)}`);
-      for (const cal of r.calibration) {
-        updateCalState(cal.gate, cal.l_eff_um, cal.tau_offset_ns);
-      }
-    } else {
-      showToast(r.msg || '查询失败', true);
-    }
-  });
-}
-
-function loadRun(filename) {
-  api('/api/cal/load_run', { path: filename }).then(r => {
-    if (r.ok) {
-      pendingCaptured = null;
-      document.getElementById('step-gate').style.display = 'none';
-      document.getElementById('step-collect').style.display = 'block';
-      selectedGate = r.gate;
-      document.getElementById('active-gate-label').textContent = `Gate ${r.gate}`;
-      document.getElementById('point-count').textContent = r.points.length;
-
-      const tbody = document.getElementById('points-body');
-      tbody.innerHTML = '';
-      for (const p of r.points) {
-        const row = tbody.insertRow();
-        const dtVal = p.dt_meas_us != null ? p.dt_meas_us : p.dt_us;
-        const vMeas = p.v_meas_ms != null ? p.v_meas_ms.toFixed(3) : '--';
-        const vTrue = p.v_true_ms != null ? p.v_true_ms.toFixed(3) : '--';
-        const cells = [
-          tbody.rows.length, p.h_mm,
-          vMeas, vTrue,
-          (dtVal != null ? dtVal.toFixed(1) : '--'), '--',
-        ];
-        cells.forEach(c => { const td = row.insertCell(); td.textContent = c; });
-      }
-      if (r.result) {
-        showFitResult(r.result);
-      } else {
-        document.getElementById('step-results').style.display = 'none';
-      }
-      document.getElementById('btn-fit').disabled = (r.points.length < 2);
-    } else {
-      showToast(r.msg || '加载失败', true);
-    }
-  });
-}
-
-// ── 消息处理（仅来自 WebSocket 推送） ──────────────────────────────────
 function handleMessage(msg) {
-  if (!msg || typeof msg !== 'object' || !msg.type) {
-    console.warn('WS received invalid message', msg);
+  if (!msg || typeof msg !== 'object' || !msg.type) return;
+  if (msg.type === 'init') {
+    // 用缓存值初始化校准显示
+    const cal = msg.esp32_cal;
+    if (cal) {
+      for (const g of ['0', '1']) {
+        const c = cal[g];
+        if (!c) continue;
+        const elL = document.getElementById(`cal-l-${g}`);
+        const elTau = document.getElementById(`cal-tau-${g}`);
+        if (elL) elL.textContent = (c.l_eff_um / 1000).toFixed(2);
+        if (elTau) elTau.textContent = c.tau_offset_ns;
+      }
+      const cs = document.getElementById('cal-status');
+      if (cs) {
+        const l0 = document.getElementById('cal-l-0')?.textContent || '10.00';
+        const t0 = document.getElementById('cal-tau-0')?.textContent || '0';
+        const l1 = document.getElementById('cal-l-1')?.textContent || '10.00';
+        const t1 = document.getElementById('cal-tau-1')?.textContent || '0';
+        cs.textContent = `G0 L=${l0} τ=${t0}  G1 L=${l1} τ=${t1}`;
+      }
+    }
     return;
   }
-  switch (msg.type) {
-    case 'init':
-      handleInit(msg);
-      break;
-    case 'live_speed':
-      updateSpeed(msg.gate, msg.speed_ms, msg.dt_us);
-      break;
-    case 'sample_captured':
-      showCapturedSample(msg);
-      break;
-    case 'temp':
-      updateTemp(msg.c);
-      break;
-    case 'rh':
-      updateRh(msg.pct);
-      break;
-    case 'esp32_ack':
-      updateCalState(msg.gate, msg.l_eff_um, msg.tau_offset_ns);
-      break;
-    default:
-      console.log('unhandled msg:', msg);
+  if (msg.type === 'sample_captured') {
+    if (dataMode === 'calibrate' && pendingCaptured && !capturedOnce) {
+      pendingCaptured.v_meas_ms = msg.v_meas_ms;
+      pendingCaptured.dt_meas_us = msg.dt_us;
+      capturedOnce = true;
+      document.getElementById('sv-meas').textContent = msg.v_meas_ms.toFixed(3);
+      document.getElementById('sv-dt').textContent = msg.dt_us?.toFixed(1) ?? '--';
+      const dev = ((msg.v_meas_ms - msg.v_true_ms) / msg.v_true_ms * 100);
+      document.getElementById('sv-deviation').textContent = dev.toFixed(1) + '%';
+    }
+    return;
+  }
+  if (msg.type === 'live_speed') {
+    updateDashboard(msg);
+    if (dataMode === 'calibrate' && currentGate != null &&
+        msg.gate === currentGate && pendingCaptured && !capturedOnce) {
+      pendingCaptured.v_meas_ms = msg.speed_ms;
+      pendingCaptured.dt_meas_us = msg.dt_us;
+      capturedOnce = true;
+      document.getElementById('sv-meas').textContent = msg.speed_ms.toFixed(3);
+      document.getElementById('sv-dt').textContent = msg.dt_us?.toFixed(1) ?? '--';
+      const dev = ((msg.speed_ms - pendingCaptured.v_true_ms) / pendingCaptured.v_true_ms * 100);
+      document.getElementById('sv-deviation').textContent = dev.toFixed(1) + '%';
+    }
+    return;
+  }
+  if (msg.type === 'temp' || msg.type === 'rh') {
+    updateDashboard(msg);
+    return;
+  }
+  if (msg.type === 'esp32_ack' || msg.type === 'cal_state') {
+    updateCalStatus(msg);
+    return;
   }
 }
 
-// ── 仪表盘 ─────────────────────────────────────────────────────────────
 function setMqttStatus(status) {
   const el = document.getElementById('mqtt-status');
   if (!el) return;
   el.className = 'status-dot';
   if (status === 'connected') { el.classList.add('status-connected'); el.textContent = '已连接'; }
   else if (status === 'disconnected') { el.classList.add('status-disconnected'); el.textContent = '断开'; }
-  else { el.classList.add('status-unknown'); el.textContent = '未知'; }
+  else { el.classList.add('status-unknown'); el.textContent = '连接中'; }
 }
 
-function updateSpeed(gate, speed_ms, dt_us) {
-  const speedEl = document.getElementById(`speed-${gate}`);
-  const dtEl = document.getElementById(`dt-${gate}`);
-  if (speedEl) speedEl.textContent = speed_ms > 0 ? speed_ms.toFixed(2) : '--.--';
-  if (dtEl) dtEl.textContent = dt_us;
+function updateDashboard(msg) {
+  if (msg.type === 'live_speed') {
+    const g = msg.gate;
+    const speedEl = document.getElementById(`speed-${g}`);
+    const dtEl = document.getElementById(`dt-${g}`);
+    if (speedEl) speedEl.textContent = msg.speed_ms?.toFixed(2) ?? '--';
+    if (dtEl) dtEl.textContent = msg.dt_us?.toFixed(0) ?? '--';
+  } else if (msg.type === 'temp') {
+    const tempEl = document.getElementById('temp');
+    if (tempEl) tempEl.textContent = msg.c?.toFixed(1) ?? '--';
+  } else if (msg.type === 'rh') {
+    const rhEl = document.getElementById('rh');
+    if (rhEl) rhEl.textContent = msg.pct?.toFixed(1) ?? '--';
+  }
 }
 
-function updateTemp(c) { const el = document.getElementById('temp'); if (el) el.textContent = c.toFixed(1); }
-function updateRh(pct) { const el = document.getElementById('rh'); if (el) el.textContent = pct.toFixed(1); }
+function updateCalStatus(msg) {
+  const gate = msg.gate;
+  if (gate == null) return;
+  const l = msg.l_eff_um / 1000;
+  const tau = msg.tau_offset_ns;
+  const elL = document.getElementById(`cal-l-${gate}`);
+  const elTau = document.getElementById(`cal-tau-${gate}`);
+  if (elL) elL.textContent = l.toFixed(2);
+  if (elTau) elTau.textContent = tau;
 
-function updateCalState(gate, lEff, tau) {
-  const lEl = document.getElementById(`cal-l-${gate}`);
-  const tauEl = document.getElementById(`cal-tau-${gate}`);
-  if (lEl) lEl.textContent = (lEff / 1000).toFixed(2);
-  if (tauEl) tauEl.textContent = tau;
-  // 显示两个门的校准状态（仅在具备 cal-status 元素的页面生效）
   const calStatus = document.getElementById('cal-status');
-  if (!calStatus) return;
-  const g0l = (document.getElementById('cal-l-0')?.textContent || '10.00');
-  const g0t = (document.getElementById('cal-tau-0')?.textContent || '0');
-  const g1l = (document.getElementById('cal-l-1')?.textContent || '10.00');
-  const g1t = (document.getElementById('cal-tau-1')?.textContent || '0');
-  calStatus.textContent =
-    `Gate0: L=${g0l}mm τ=${g0t}ns  Gate1: L=${g1l}mm τ=${g1t}ns`;
-}
-
-function handleInit(msg) {
-  if (msg.esp32_cal) {
-    for (const [g, cal] of Object.entries(msg.esp32_cal)) {
-      updateCalState(parseInt(g), cal.l_eff_um, cal.tau_offset_ns);
-    }
-  }
-  const runList = document.getElementById('run-list');
-  if (runList && msg.runs) {
-    runList.innerHTML = '';
-    for (const r of msg.runs) {
-      const btn = document.createElement('button');
-      btn.className = 'btn btn-sm';
-      btn.textContent = r.replace('.json', '');
-      btn.onclick = () => loadRun(r);
-      runList.appendChild(btn);
-    }
+  if (calStatus) {
+    const l0 = (document.getElementById('cal-l-0')?.textContent) || '10.00';
+    const t0 = (document.getElementById('cal-tau-0')?.textContent) || '0';
+    const l1 = (document.getElementById('cal-l-1')?.textContent) || '10.00';
+    const t1 = (document.getElementById('cal-tau-1')?.textContent) || '0';
+    calStatus.textContent = `G0 L=${l0} τ=${t0}  G1 L=${l1} τ=${t1}`;
   }
 }
 
-// ── 校准页面 ──────────────────────────────────────────────────────────
-let selectedGate = null;
-let pendingCaptured = null;
+function queryESP32() {
+  api('/api/cal/query', {}).then(r => {
+    if (r.ok && r.calibration) {
+      r.calibration.forEach(c => {
+        const elL = document.getElementById(`cal-l-${c.gate}`);
+        const elTau = document.getElementById(`cal-tau-${c.gate}`);
+        if (elL) elL.textContent = (c.l_eff_um / 1000).toFixed(2);
+        if (elTau) elTau.textContent = c.tau_offset_ns;
+      });
+      setCalFeedback(`已查询 (${r.calibration.length} 门)`);
+    } else {
+      setCalFeedback('查询失败', true);
+    }
+  });
+  setCalFeedback('查询中...');
+}
+function setCalFeedback(text, isError) {
+  const el = document.getElementById('cal-status');
+  if (!el) return;
+  if (calFeedbackTimer) clearTimeout(calFeedbackTimer);
+  el.textContent = text;
+  if (isError) el.style.color = 'var(--color-error)';
+  else el.style.color = 'var(--fg-primary)';
+  calFeedbackTimer = setTimeout(() => {
+    el.style.color = '';
+    const l0 = document.getElementById('cal-l-0');
+    const l1 = document.getElementById('cal-l-1');
+    if (l0 && l1) {
+      el.textContent = `G0 L=${l0.textContent} τ=${document.getElementById('cal-tau-0').textContent}  G1 L=${l1.textContent} τ=${document.getElementById('cal-tau-1').textContent}`;
+    } else {
+      el.textContent = text;
+    }
+  }, 3000);
+}
 
-function selectGate(gate) {
-  selectedGate = gate;
-  pendingCaptured = null;
-  document.getElementById('active-gate-label').textContent = `Gate ${gate}`;
+// ── Calibration UI ────────────────────────────────────────────────────
+
+function selectGate(g) {
+  currentGate = g;
   document.getElementById('step-gate').style.display = 'none';
   document.getElementById('step-collect').style.display = 'block';
-  // 重置数据收集 UI
-  document.getElementById('points-body').innerHTML = '';
-  document.getElementById('point-count').textContent = '0';
-  document.getElementById('step-results').style.display = 'none';
-  document.getElementById('live-sample').style.display = 'none';
-  document.getElementById('btn-fit').disabled = true;
+  document.getElementById('active-gate-label').textContent = `Gate ${g}`;
 }
 
-function showCapturedSample(msg) {
-  const btnReady = document.getElementById('btn-ready');
-  const liveSample = document.getElementById('live-sample');
-  // 仅在 calibrate.html 页面有效，仪表盘安全跳过
-  if (!btnReady || !liveSample) return;
-
-  btnReady.disabled = false;
-  btnReady.textContent = '🎯 就绪 - 等待物体通过';
-
-  liveSample.style.display = 'block';
-  const svMeas = document.getElementById('sv-meas');
-  const svTrue = document.getElementById('sv-true');
-  const svDt = document.getElementById('sv-dt');
-  if (svMeas) svMeas.textContent = msg.v_meas_ms.toFixed(3);
-  if (svTrue) svTrue.textContent = msg.v_true_ms.toFixed(3);
-  if (svDt) svDt.textContent = msg.dt_us.toFixed(1);
-
-  const dev = ((msg.v_meas_ms - msg.v_true_ms) / msg.v_true_ms * 100);
-  const devEl = document.getElementById('sv-deviation');
-  if (devEl) {
-    devEl.textContent = `${dev >= 0 ? '+' : ''}${dev.toFixed(2)}%`;
-    devEl.style.color = Math.abs(dev) < 5 ? '#7ee787' : '#f85149';
-  }
-
-  // 更新点计数（非确认提交前预览）
-  const pointCount = document.getElementById('point-count');
-  if (pointCount && msg.count) pointCount.textContent = msg.count;
-
-  pendingCaptured = msg;
+async function readySample() {
+  const h = parseFloat(document.getElementById('h-input').value);
+  if (!h || h <= 0) return;
+  const r = await api('/api/cal/ready_sample', { gate: currentGate, h_mm: h });
+  if (!r.ok) { setCalFeedback(r.msg || '失败', true); return; }
+  const g = 9.80665;
+  const vTrue = Math.sqrt(2 * g * h / 1000);
+  pendingCaptured = { h_mm: h, v_true_ms: vTrue, v_meas_ms: null, dt_meas_us: null };
+  capturedOnce = false;
+  document.getElementById('sv-true').textContent = vTrue.toFixed(3);
+  document.getElementById('sv-meas').textContent = '等待...';
+  document.getElementById('sv-dt').textContent = '--';
+  document.getElementById('sv-deviation').textContent = '--';
+  document.getElementById('live-sample').style.display = 'block';
 }
 
-function addPendingRow() {
+async function confirmSample() {
   if (!pendingCaptured) return;
+  const r = await api('/api/cal/confirm', {});
+  document.getElementById('live-sample').style.display = 'none';
+  if (r.ok) {
+    addPointToTable({
+      h_mm: pendingCaptured.h_mm,
+      v_true_ms: pendingCaptured.v_true_ms,
+      v_meas_ms: pendingCaptured.v_meas_ms || 0,
+      dt_meas_us: pendingCaptured.dt_meas_us || 0,
+    });
+  }
+  pendingCaptured = null;
+  const count = document.querySelectorAll('#points-body tr').length;
+  document.getElementById('btn-fit').disabled = count < 2;
+}
+
+function addPointToTable(p) {
   const tbody = document.getElementById('points-body');
   const row = tbody.insertRow();
-  const cells = [
-    tbody.rows.length,
-    pendingCaptured.h_mm,
-    pendingCaptured.v_meas_ms.toFixed(3),
-    pendingCaptured.v_true_ms.toFixed(3),
-    pendingCaptured.dt_us.toFixed(1),
-    '--',
-  ];
-  cells.forEach(c => { const td = row.insertCell(); td.textContent = c; });
-  document.getElementById('point-count').textContent = tbody.rows.length;
-  // 启用拟合按钮
-  document.getElementById('btn-fit').disabled = (tbody.rows.length < 2);
+  const idx = tbody.rows.length;
+  row.innerHTML = `<td>${idx}</td><td>${p.h_mm.toFixed(0)}</td><td>${p.v_meas_ms.toFixed(3)}</td><td>${p.v_true_ms.toFixed(3)}</td><td>${p.dt_meas_us.toFixed(1)}</td><td>--</td>`;
+  document.getElementById('point-count').textContent = idx;
+}
+
+function discardSample() {
+  document.getElementById('live-sample').style.display = 'none';
   pendingCaptured = null;
 }
 
-function hideLiveSample() {
-  document.getElementById('live-sample').style.display = 'none';
+async function runFit() {
+  const r = await api('/api/cal/fit', {});
+  if (!r.ok) { setCalFeedback(r.msg || '拟合失败', true); return; }
+
+  document.getElementById('step-collect').style.display = 'none';
+  document.getElementById('step-results').style.display = 'block';
+
+  document.getElementById('r-leff').textContent = (r.l_eff_um / 1000).toFixed(3);
+  document.getElementById('r-tau').textContent = r.tau_offset_ns.toFixed(1);
+  document.getElementById('r-rsq').textContent = r.r_squared.toFixed(5);
+
+  // 更新表格中的残差
+  const residuals = r.residuals_us || [];
+  const rows = document.querySelectorAll('#points-body tr');
+  rows.forEach((row, i) => {
+    const cells = row.querySelectorAll('td');
+    if (cells.length >= 6 && i < residuals.length) {
+      cells[5].textContent = residuals[i].toFixed(2);
+    }
+  });
+
+  // 重绘图表 — 读取表格中 v_true_ms, dt_meas_us
+  const chartData = [];
+  rows.forEach(row => {
+    const c = row.querySelectorAll('td');
+    if (c.length >= 5) chartData.push({
+      v_true_ms: parseFloat(c[3].textContent),
+      dt_meas_us: parseFloat(c[4].textContent),
+    });
+  });
+  drawFitChart(chartData, r);
 }
 
-// ── Chart（校准拟合残差图） ──────────────────────────────────────────
-let fitChart = null;
+function drawFitChart(points, result) {
+  if (fitChart) fitChart.destroy();
+  const ctx = document.getElementById('fit-chart')?.getContext('2d');
+  if (!ctx || points.length < 2) return;
 
-function initFitChart() {
-  const ctx = document.getElementById('fit-chart');
-  if (!ctx) return;
+  const pts = points.map(p => ({
+    x: 1 / p.v_true_ms,
+    y: p.dt_meas_us,
+  }));
+
+  const xs = pts.map(p => p.x);
+  const xMin = Math.min(...xs);
+  const xMax = Math.max(...xs);
+  const lEff = result.l_eff_um;
+  const tauUs = (result.tau_offset_ns || 0) / 1000;
+  const lineData = [
+    { x: xMin, y: lEff * xMin + tauUs },
+    { x: xMax, y: lEff * xMax + tauUs },
+  ];
+
   fitChart = new Chart(ctx, {
     type: 'scatter',
     data: {
       datasets: [
-        { label: '数据点 (1/v_true, dt)', data: [], backgroundColor: '#58a6ff', pointRadius: 6 },
-        { label: '拟合直线', data: [], borderColor: '#f0883e', type: 'line', fill: false, pointRadius: 0, borderWidth: 2 },
+        {
+          label: '数据点',
+          data: pts,
+          backgroundColor: '#6e95c4',
+          pointRadius: 5,
+        },
+        {
+          label: '拟合',
+          data: lineData,
+          type: 'line',
+          borderColor: '#c4704a',
+          borderWidth: 2,
+          pointRadius: 0,
+          fill: false,
+          showLine: true,
+        },
       ],
     },
     options: {
-      responsive: true, maintainAspectRatio: false,
+      responsive: true,
+      plugins: { legend: { display: false } },
       scales: {
-        x: { title: { display: true, text: '1 / v_true (s/m)' }, grid: { color: '#21262d' } },
-        y: { title: { display: true, text: 'dt (μs)' }, grid: { color: '#21262d' } },
+        x: { title: { display: true, text: '1 / v_true (s/m)', color: '#9ba0ab' },
+             grid: { color: '#292c33' }, ticks: { color: '#616671' } },
+        y: { title: { display: true, text: 'dt (μs)', color: '#9ba0ab' },
+             grid: { color: '#292c33' }, ticks: { color: '#616671' } },
       },
-      plugins: { legend: { labels: { color: '#c9d1d9' } } },
     },
   });
 }
 
-function showFitResult(r) {
-  document.getElementById('step-results').style.display = 'block';
-  document.getElementById('r-leff').textContent = (r.l_eff_um / 1000).toFixed(3);
-  document.getElementById('r-tau').textContent = r.tau_offset_ns.toFixed(1);
-  document.getElementById('r-rsq').textContent = r.r_squared.toFixed(4);
+async function pushToESP32() {
+  const r = await api('/api/cal/push', { gate: currentGate });
+  if (r.ok) { setCalFeedback('已推送'); }
+  else { setCalFeedback('推送失败', true); }
+}
 
-  // 更新残差
-  const tbody = document.getElementById('points-body');
-  if (tbody) {
-    for (let i = 0; i < r.residuals_us.length && i < tbody.rows.length; i++) {
-      const cell = tbody.rows[i].cells[5];
-      if (cell) cell.textContent = r.residuals_us[i].toFixed(2);
-    }
-  }
+async function saveLocal() {
+  const r = await api('/api/cal/save_local', {});
+  if (r.ok) { setCalFeedback('已保存'); }
+  else { setCalFeedback('保存失败', true); }
+}
 
-  // 残差图
-  if (fitChart && tbody) {
-    const points = [];
-    const linePoints = [];
-    for (let i = 0; i < tbody.rows.length; i++) {
-      const vTrue = parseFloat(tbody.rows[i].cells[3].textContent);
-      const dt = parseFloat(tbody.rows[i].cells[4].textContent);
-      if (isFinite(vTrue) && isFinite(dt) && vTrue > 0) {
-        points.push({ x: 1 / vTrue, y: dt });
-      }
-    }
-    if (points.length >= 2) {
-      const xs = points.map(p => p.x);
-      const xMin = Math.min(...xs) * 0.9;
-      const xMax = Math.max(...xs) * 1.1;
-      const T = r.tau_offset_ns / 1000;
-      for (let i = 0; i < 20; i++) {
-        const x = xMin + (xMax - xMin) * i / 19;
-        linePoints.push({ x, y: r.l_eff_um * x + T });
-      }
-    }
-    fitChart.data.datasets[0].data = points;
-    fitChart.data.datasets[1].data = linePoints;
-    fitChart.update();
+async function exportRun() {
+  const r = await api('/api/cal/export', {});
+  if (r.ok && r.msg) {
+    const a = document.createElement('a');
+    a.href = `/api/runs/${r.msg}`;
+    a.download = r.msg;
+    a.click();
   }
 }
 
-// ── Toast ─────────────────────────────────────────────────────────────
-const MAX_TOASTS = 5;
-
-function showToast(msg, isError) {
-  const container = document.getElementById('toast-container') || (() => {
-    const c = document.createElement('div');
-    c.id = 'toast-container';
-    c.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:9999;display:flex;flex-direction:column;gap:8px;';
-    document.body.appendChild(c);
-    return c;
-  })();
-
-  // Remove oldest if at cap
-  while (container.children.length >= MAX_TOASTS) {
-    container.firstChild.remove();
-  }
-
-  const el = document.createElement('div');
-  el.textContent = msg;
-  el.style.cssText = `padding:12px 20px;border-radius:6px;font-size:0.9rem;max-width:400px;
-    background:${isError?'#b62324':'#238636'};color:#fff;border:1px solid ${isError?'#da3633':'#2ea043'}`;
-  container.appendChild(el);
-  setTimeout(() => el.remove(), 4000);
+function initFitChart() {
+  // chart is initialized on demand in runFit
 }
 
-// ── 启动 ──────────────────────────────────────────────────────────────
+// ── KaTeX ─────────────────────────────────────────────────────────────
+
+function renderCalFormulas() {
+  const formulas = [
+    { id: 'sv-true-label',     tex: 'v_{\\text{true}} = \\sqrt{2gh}' },
+    { id: 'cal-formula-model', tex: '\\text{dt} = L_{\\text{eff}} / v_{\\text{true}} + \\tau_{\\text{offset}}' },
+  ];
+  if (typeof katex === 'undefined') {
+    for (const { id } of formulas) {
+      const el = document.getElementById(id);
+      if (el) el.textContent = id === 'sv-true-label' ? 'v_true = √(2gh)' : 'dt = L_eff / v + τ';
+    }
+    return;
+  }
+  for (const { id, tex } of formulas) {
+    const el = document.getElementById(id);
+    if (el) katex.render(tex, el, { displayMode: false, throwOnError: false });
+  }
+}
+
+// ── Run history ───────────────────────────────────────────────────────
+
+async function loadRunHistory() {
+  const container = document.getElementById('run-list');
+  if (!container) return;
+  try {
+    const r = await fetch('/api/runs').then(r => r.json());
+    const runs = r.runs || [];
+    if (runs.length === 0) {
+      container.innerHTML = '<span style="color:var(--fg-muted);font-size:0.82rem">--</span>';
+      return;
+    }
+    container.innerHTML = '';
+    for (const run of runs.slice().reverse().slice(0, 20)) {
+      const el = document.createElement('button');
+      el.className = 'btn btn-sm';
+      const label = run.filename || run;
+      el.textContent = typeof label === 'string' ? label.replace(/^.*\//, '').replace(/\.json$/, '') : label;
+      el.onclick = () => api('/api/cal/load_run', { path: run.filename || run }).then(r => {
+        if (!r.ok || !r.result) {
+          setCalFeedback(r.msg || '加载失败', true);
+          return;
+        }
+        setCalFeedback('已加载');
+        document.getElementById('r-leff').textContent = (r.result.l_eff_um / 1000).toFixed(3);
+        document.getElementById('r-tau').textContent = r.result.tau_offset_ns.toFixed(1);
+        document.getElementById('r-rsq').textContent = r.result.r_squared.toFixed(5);
+
+        const tbody = document.getElementById('points-body');
+        tbody.innerHTML = '';
+        const pts = r.points || [];
+        const residuals = r.result.residuals_us || [];
+        pts.forEach((p, i) => {
+          const row = tbody.insertRow();
+          row.innerHTML = [
+            `<td>${i + 1}</td>`,
+            `<td>${p.h_mm.toFixed(0)}</td>`,
+            `<td>${(p.v_meas_ms || 0).toFixed(3)}</td>`,
+            `<td>${p.v_true_ms.toFixed(3)}</td>`,
+            `<td>${(p.dt_meas_us || 0).toFixed(1)}</td>`,
+            `<td>${i < residuals.length ? residuals[i].toFixed(2) : '--'}</td>`,
+          ].join('');
+        });
+        document.getElementById('point-count').textContent = pts.length;
+        document.getElementById('step-collect').style.display = 'none';
+        document.getElementById('step-results').style.display = 'block';
+
+        if (fitChart) fitChart.destroy();
+        drawFitChart(pts, r.result);
+      });
+      container.appendChild(el);
+    }
+  } catch (_) {
+    container.innerHTML = '<span style="color:var(--color-error);font-size:0.82rem">加载失败</span>';
+  }
+}
+
 window.addEventListener('DOMContentLoaded', () => {
-  try { initFitChart(); } catch (e) { console.error('Chart init failed', e); }
+  renderCalFormulas();
+  initFitChart();
+  loadRunHistory();
   connectWS();
 });
+window.addEventListener('beforeunload', cleanupWS);

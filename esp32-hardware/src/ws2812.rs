@@ -113,6 +113,27 @@ impl PulsesCache {
     }
 }
 
+// ── Encoding ──────────────────────────────────────────
+
+/// Encode an RGB color into WS2812 pulse codes (GRB order, MSB-first).
+///
+/// Populates `buffer[0..24]` with the 24 data pulses and `buffer[24]` with
+/// an end marker.
+fn encode_pulses(color: Rgb, buffer: &mut [PulseCode; PULSE_COUNT]) {
+    for (byte_idx, &byte) in [color.g, color.r, color.b].iter().enumerate() {
+        for bit in 0..8 {
+            let i = byte_idx * 8 + bit;
+            let is_one = (byte >> (7 - bit)) & 1 == 1;
+            buffer[i] = if is_one {
+                PulseCode::new(Level::High, T1H, Level::Low, T1L)
+            } else {
+                PulseCode::new(Level::High, T0H, Level::Low, T0L)
+            };
+        }
+    }
+    buffer[BITS] = PulseCode::end_marker();
+}
+
 // ── WS2812 驱动───────────────────────────────
 
 /// WS2812 RGB LED 驱动（含 LRU 编码缓存）
@@ -154,17 +175,372 @@ impl Ws2812 {
     }
 
     fn encode(&mut self, color: Rgb) {
-        for (byte_idx, &byte) in [color.g, color.r, color.b].iter().enumerate() {
-            for bit in 0..8 {
-                let i = byte_idx * 8 + bit;
-                let is_one = (byte >> (7 - bit)) & 1 == 1;
-                self.buffer[i] = if is_one {
-                    PulseCode::new(Level::High, T1H, Level::Low, T1L)
-                } else {
-                    PulseCode::new(Level::High, T0H, Level::Low, T0L)
-                };
+        encode_pulses(color, &mut self.buffer);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ── helper predicates ───────────────────────────
+
+    fn is_zero_bit(p: PulseCode) -> bool {
+        p == PulseCode::new(Level::High, T0H, Level::Low, T0L)
+    }
+
+    fn is_one_bit(p: PulseCode) -> bool {
+        p == PulseCode::new(Level::High, T1H, Level::Low, T1L)
+    }
+
+    // ── encoding tests ──────────────────────────────
+
+    /// (0,0,0) -> all 24 data bits are zero-bit pulses
+    #[test]
+    fn encode_black_all_zero_bits() {
+        let mut buf = [PulseCode::default(); PULSE_COUNT];
+        encode_pulses(Rgb::new(0, 0, 0), &mut buf);
+        for i in 0..BITS {
+            assert!(is_zero_bit(buf[i]), "bit {i} should be zero-pulse");
+        }
+        assert_eq!(buf[BITS], PulseCode::end_marker());
+    }
+
+    /// (255,255,255) -> all 24 data bits are one-bit pulses
+    #[test]
+    fn encode_white_all_one_bits() {
+        let mut buf = [PulseCode::default(); PULSE_COUNT];
+        encode_pulses(Rgb::new(255, 255, 255), &mut buf);
+        for i in 0..BITS {
+            assert!(is_one_bit(buf[i]), "bit {i} should be one-pulse");
+        }
+        assert_eq!(buf[BITS], PulseCode::end_marker());
+    }
+
+    /// (255,0,0) -> GRB order: G=0 (8 zeros), R=255 (8 ones), B=0 (8 zeros)
+    #[test]
+    fn encode_red_grb_order() {
+        let mut buf = [PulseCode::default(); PULSE_COUNT];
+        encode_pulses(Rgb::new(255, 0, 0), &mut buf);
+        for i in 0..8 {
+            assert!(is_zero_bit(buf[i]), "G byte bit {i} should be zero");
+        }
+        for i in 8..16 {
+            assert!(is_one_bit(buf[i]), "R byte bit {i} should be one");
+        }
+        for i in 16..BITS {
+            assert!(is_zero_bit(buf[i]), "B byte bit {i} should be zero");
+        }
+    }
+
+    /// (0,255,0) -> GRB order: G=255, R=0, B=0
+    #[test]
+    fn encode_green_grb_order() {
+        let mut buf = [PulseCode::default(); PULSE_COUNT];
+        encode_pulses(Rgb::new(0, 255, 0), &mut buf);
+        for i in 0..8 {
+            assert!(is_one_bit(buf[i]), "G byte bit {i} should be one");
+        }
+        for i in 8..BITS {
+            assert!(is_zero_bit(buf[i]), "R/B byte bit {i} should be zero");
+        }
+    }
+
+    /// (0,0,255) -> GRB order: G=0, R=0, B=255
+    #[test]
+    fn encode_blue_grb_order() {
+        let mut buf = [PulseCode::default(); PULSE_COUNT];
+        encode_pulses(Rgb::new(0, 0, 255), &mut buf);
+        for i in 0..16 {
+            assert!(is_zero_bit(buf[i]), "G/R byte bit {i} should be zero");
+        }
+        for i in 16..BITS {
+            assert!(is_one_bit(buf[i]), "B byte bit {i} should be one");
+        }
+    }
+
+    /// (128,128,128) -> each byte 0b10000000 -> MSB first: one, then seven zeros
+    #[test]
+    fn encode_mid_gray_msb_first() {
+        let mut buf = [PulseCode::default(); PULSE_COUNT];
+        encode_pulses(Rgb::new(128, 128, 128), &mut buf);
+        for byte_start in [0usize, 8, 16] {
+            assert!(
+                is_one_bit(buf[byte_start]),
+                "byte offset {byte_start} MSB should be one"
+            );
+            for bit in 1..8 {
+                assert!(
+                    is_zero_bit(buf[byte_start + bit]),
+                    "byte offset {byte_start} bit {bit} should be zero"
+                );
             }
         }
-        self.buffer[BITS] = PulseCode::end_marker();
+    }
+
+    /// (1,0,0) -> single-channel: R=1 gives LSB set at bit 15
+    #[test]
+    fn encode_single_channel_min() {
+        let mut buf = [PulseCode::default(); PULSE_COUNT];
+        encode_pulses(Rgb::new(1, 0, 0), &mut buf);
+        // G=0: all zero
+        for i in 0..8 {
+            assert!(is_zero_bit(buf[i]), "G byte bit {i} should be zero");
+        }
+        // R=1: 7 zeros then a one at LSB (bit 15)
+        for i in 8..15 {
+            assert!(is_zero_bit(buf[i]), "R byte bit {i} should be zero");
+        }
+        assert!(is_one_bit(buf[15]), "R byte LSB (bit 15) should be one");
+        // B=0: all zero
+        for i in 16..BITS {
+            assert!(is_zero_bit(buf[i]), "B byte bit {i} should be zero");
+        }
+    }
+
+    /// End marker is always at index 24
+    #[test]
+    fn encode_end_marker_position() {
+        let colors = [
+            Rgb::new(0, 0, 0),
+            Rgb::new(255, 255, 255),
+            Rgb::new(128, 64, 32),
+        ];
+        for &c in &colors {
+            let mut buf = [PulseCode::default(); PULSE_COUNT];
+            encode_pulses(c, &mut buf);
+            assert_eq!(buf[BITS], PulseCode::end_marker(), "end marker for {:?}", c);
+        }
+    }
+
+    /// Every encode call produces exactly PULSE_COUNT pulses (24 data + 1 end)
+    #[test]
+    fn encode_pulse_count() {
+        let mut buf = [PulseCode::default(); PULSE_COUNT];
+        encode_pulses(Rgb::new(1, 2, 3), &mut buf);
+        assert_eq!(buf.len(), PULSE_COUNT);
+    }
+
+    // ── LRU cache tests ─────────────────────────────
+
+    #[test]
+    fn cache_new_is_empty() {
+        let cache = PulsesCache::new();
+        assert_eq!(cache.count, 0);
+    }
+
+    #[test]
+    fn cache_miss_returns_none() {
+        let mut cache = PulsesCache::new();
+        assert!(cache.lookup(Rgb::new(255, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn cache_insert_and_hit() {
+        let mut cache = PulsesCache::new();
+        let color = Rgb::new(100, 150, 200);
+        let pulses = [PulseCode::new(Level::High, 10, Level::Low, 20); PULSE_COUNT];
+        cache.insert(color, &pulses);
+        assert_eq!(cache.count, 1);
+
+        let retrieved = cache.lookup(color);
+        assert!(retrieved.is_some(), "should hit after insert");
+        assert_eq!(retrieved.unwrap(), pulses);
+    }
+
+    #[test]
+    fn cache_hit_returns_correct_value_by_color() {
+        let mut cache = PulsesCache::new();
+        let c1 = Rgb::new(10, 20, 30);
+        let c2 = Rgb::new(40, 50, 60);
+        let p1 = [PulseCode::new(Level::High, 1, Level::Low, 2); PULSE_COUNT];
+        let p2 = [PulseCode::new(Level::High, 3, Level::Low, 4); PULSE_COUNT];
+
+        cache.insert(c1, &p1);
+        cache.insert(c2, &p2);
+
+        assert_eq!(cache.lookup(c1), Some(p1));
+        assert_eq!(cache.lookup(c2), Some(p2));
+    }
+
+    #[test]
+    fn cache_miss_after_insert_returns_none_for_unknown() {
+        let mut cache = PulsesCache::new();
+        let pulses = [PulseCode::default(); PULSE_COUNT];
+        cache.insert(Rgb::new(1, 2, 3), &pulses);
+        assert!(cache.lookup(Rgb::new(4, 5, 6)).is_none());
+    }
+
+    #[test]
+    fn cache_fills_to_capacity() {
+        let mut cache = PulsesCache::new();
+        let colors = [Rgb::new(1, 0, 0), Rgb::new(0, 1, 0), Rgb::new(0, 0, 1)];
+        let pulses = [PulseCode::new(Level::High, 99, Level::Low, 99); PULSE_COUNT];
+
+        for &c in &colors {
+            cache.insert(c, &pulses);
+        }
+        assert_eq!(cache.count, CACHE_SIZE);
+
+        for &c in &colors {
+            assert!(cache.lookup(c).is_some(), "{:?} should be in cache", c);
+        }
+    }
+
+    #[test]
+    fn cache_evicts_oldest_when_full() {
+        let mut cache = PulsesCache::new();
+        let pulses = [PulseCode::new(Level::High, 42, Level::Low, 42); PULSE_COUNT];
+
+        let a = Rgb::new(1, 0, 0);
+        let b = Rgb::new(0, 1, 0);
+        let c = Rgb::new(0, 0, 1);
+        let d = Rgb::new(1, 1, 0);
+
+        cache.insert(a, &pulses);
+        cache.insert(b, &pulses);
+        cache.insert(c, &pulses);
+        // cache: [A(t=0), B(t=1), C(t=2)], tick = 3
+
+        cache.insert(d, &pulses);
+        // D evicts A (freshness 0 = oldest)
+        assert_eq!(cache.count, CACHE_SIZE);
+
+        assert!(cache.lookup(d).is_some(), "D should be in cache");
+        assert!(cache.lookup(b).is_some(), "B should still be in cache");
+        assert!(cache.lookup(c).is_some(), "C should still be in cache");
+        assert!(cache.lookup(a).is_none(), "A should be evicted (oldest)");
+    }
+
+    #[test]
+    fn cache_lru_refresh_prevents_eviction() {
+        let mut cache = PulsesCache::new();
+        let pulses = [PulseCode::new(Level::High, 42, Level::Low, 42); PULSE_COUNT];
+
+        let a = Rgb::new(1, 0, 0);
+        let b = Rgb::new(0, 1, 0);
+        let c = Rgb::new(0, 0, 1);
+        let d = Rgb::new(1, 1, 0);
+
+        cache.insert(a, &pulses); // freshness[0] = 0, tick -> 1
+        cache.insert(b, &pulses); // freshness[1] = 1, tick -> 2
+        cache.insert(c, &pulses); // freshness[2] = 2, tick -> 3
+        // entries: [A, B, C], freshness: [0, 1, 2]
+
+        // Lookup A -> refreshes A's freshness to 3, tick -> 4
+        assert!(cache.lookup(a).is_some());
+
+        // Insert D -> should evict B (freshness 1), not A (freshness 3)
+        cache.insert(d, &pulses);
+
+        assert!(cache.lookup(a).is_some(), "A should survive (refreshed)");
+        assert!(cache.lookup(c).is_some(), "C should survive");
+        assert!(cache.lookup(d).is_some(), "D should be in cache");
+        assert!(cache.lookup(b).is_none(), "B should be evicted (oldest not refreshed)");
+    }
+
+    /// Insert more than CACHE_SIZE distinct colors; only the freshest CACHE_SIZE survive.
+    #[test]
+    fn cache_capacity_enforced() {
+        let mut cache = PulsesCache::new();
+        let pulses = [PulseCode::new(Level::High, 1, Level::Low, 1); PULSE_COUNT];
+
+        // Insert 7 distinct colors: each one past the 3rd evicts the oldest
+        let colors = [
+            Rgb::new(1, 0, 0), // 0: evicted by D
+            Rgb::new(0, 1, 0), // 1: evicted by E
+            Rgb::new(0, 0, 1), // 2: evicted by F
+            Rgb::new(1, 1, 0), // 3: evicted by G
+            Rgb::new(1, 0, 1), // 4: still in cache
+            Rgb::new(0, 1, 1), // 5: still in cache
+            Rgb::new(2, 2, 2), // 6: still in cache
+        ];
+
+        for &c in &colors {
+            cache.insert(c, &pulses);
+        }
+
+        // Last 3 inserted survive
+        assert!(cache.lookup(colors[6]).is_some(), "color 6 (last) should survive");
+        assert!(cache.lookup(colors[5]).is_some(), "color 5 should survive");
+        assert!(cache.lookup(colors[4]).is_some(), "color 4 should survive");
+
+        // Everything older is evicted
+        assert!(cache.lookup(colors[3]).is_none(), "color 3 should be evicted");
+        assert!(cache.lookup(colors[2]).is_none(), "color 2 should be evicted");
+        assert!(cache.lookup(colors[1]).is_none(), "color 1 should be evicted");
+        assert!(cache.lookup(colors[0]).is_none(), "color 0 should be evicted");
+    }
+
+    /// Same color inserted, evicted, then re-inserted is findable again.
+    #[test]
+    fn cache_reinsert_after_eviction() {
+        let mut cache = PulsesCache::new();
+        let pulses = [PulseCode::new(Level::High, 5, Level::Low, 5); PULSE_COUNT];
+
+        let a = Rgb::new(1, 0, 0);
+        let b = Rgb::new(0, 1, 0);
+        let c = Rgb::new(0, 0, 1);
+
+        cache.insert(a, &pulses);
+        cache.insert(b, &pulses);
+        cache.insert(c, &pulses);
+        cache.insert(Rgb::new(9, 9, 9), &pulses); // evicts A
+
+        assert!(cache.lookup(a).is_none(), "A should be evicted");
+
+        cache.insert(a, &pulses); // re-insert
+        assert!(cache.lookup(a).is_some(), "A should be findable after re-insert");
+    }
+
+    /// tick counter wraps around without panicking
+    #[test]
+    fn cache_tick_wrapping_no_crash() {
+        let mut cache = PulsesCache::new();
+        let pulses = [PulseCode::new(Level::High, 10, Level::Low, 10); PULSE_COUNT];
+
+        // Drive tick to near wraparound
+        cache.tick = u64::MAX - 1;
+        cache.count = CACHE_SIZE;
+        cache.entries = [
+            CacheEntry { color: Rgb::new(1, 0, 0), pulses },
+            CacheEntry { color: Rgb::new(0, 1, 0), pulses },
+            CacheEntry { color: Rgb::new(0, 0, 1), pulses },
+        ];
+        cache.freshness = [u64::MAX - 1, u64::MAX, 0];
+
+        // These inserts wrap tick without panicking
+        cache.insert(Rgb::new(9, 9, 9), &pulses);
+        cache.insert(Rgb::new(8, 8, 8), &pulses);
+        assert_eq!(cache.count, CACHE_SIZE);
+    }
+
+    /// lookup returns pulse values by copy (not reference), so mutations don't affect cache
+    #[test]
+    fn cache_lookup_returns_copy() {
+        let mut cache = PulsesCache::new();
+        let color = Rgb::new(10, 20, 30);
+        let mut pulses = [PulseCode::new(Level::High, 7, Level::Low, 8); PULSE_COUNT];
+        cache.insert(color, &pulses);
+
+        // Mutate the local copy
+        pulses[0] = PulseCode::new(Level::High, 99, Level::Low, 99);
+
+        // Cache still holds the original
+        let retrieved = cache.lookup(color).unwrap();
+        assert_eq!(retrieved[0], PulseCode::new(Level::High, 7, Level::Low, 8));
+    }
+
+    /// lookups for colors that are not at index 0 still match correctly
+    #[test]
+    fn cache_lookup_middle_entry() {
+        let mut cache = PulsesCache::new();
+        let pulses = [PulseCode::default(); PULSE_COUNT];
+        let a = Rgb::new(10, 20, 30);
+        let b = Rgb::new(40, 50, 60);
+        cache.insert(a, &pulses);
+        cache.insert(b, &pulses);
+        assert!(cache.lookup(a).is_some(), "should find A (entry 0)");
+        assert!(cache.lookup(b).is_some(), "should find B (entry 1)");
     }
 }

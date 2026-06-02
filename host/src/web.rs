@@ -1,7 +1,9 @@
 use axum::{
     Json, Router,
+    extract::Path,
     extract::ws::{Message, WebSocket, WebSocketUpgrade},
     extract::State,
+    http::StatusCode,
     response::IntoResponse,
     routing::{get, post},
 };
@@ -133,6 +135,11 @@ pub fn router(event_tx: broadcast::Sender<MqttEvent>, cmd_tx: mpsc::Sender<MqttC
         .route("/api/momentum/reset", post(api_momentum_reset))
         .route("/api/momentum/sign", post(api_momentum_sign))
         .route("/api/momentum/set_speed", post(api_momentum_set_speed))
+        // REST API
+        .route("/api/runs", get(api_get_runs).post(api_create_run))
+        .route("/api/runs/{id}", get(api_get_run))
+        .route("/api/calibration", get(api_get_calibration).post(api_update_calibration))
+        .route("/api/status", get(api_get_status))
         .nest_service("/static", tower_http::services::ServeDir::new("static"))
         .with_state(state)
 }
@@ -580,6 +587,84 @@ async fn api_momentum_set_speed(
     )
 }
 
+// ── REST API ────────────────────────────────────────────────────────────────
+
+async fn api_get_runs() -> impl IntoResponse {
+    let runs = storage::list_runs();
+    (StatusCode::OK, Json(serde_json::json!({"runs": runs})))
+}
+
+async fn api_get_run(
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    match storage::load_run(&id) {
+        Some(run) => (StatusCode::OK, Json(serde_json::json!(run))),
+        None => (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": "not found"}))),
+    }
+}
+
+async fn api_create_run(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let data = {
+        let s = state.session.lock().await;
+        s.last_fit.as_ref().map(|fit| (s.active_gate, s.points.clone(), fit.clone()))
+    };
+    match data {
+        Some((gate, points, fit)) => match storage::save_run(gate, &points, &fit) {
+            Ok(filename) => (StatusCode::CREATED, Json(serde_json::json!({"ok": true, "filename": filename}))),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"ok": false, "msg": e}))),
+        },
+        None => (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok": false, "msg": "请先执行拟合"}))),
+    }
+}
+
+async fn api_get_calibration(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let s = state.session.lock().await;
+    (StatusCode::OK, Json(serde_json::json!(s.saved)))
+}
+
+async fn api_update_calibration(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<serde_json::Value>,
+) -> impl IntoResponse {
+    let mut s = state.session.lock().await;
+    if let Some(gates) = req.get("gates").and_then(|v| v.as_object()) {
+        for (key, val) in gates {
+            if let (Ok(gate_id), Some(params)) = (key.parse::<u8>(), val.as_object()) {
+                if let (Some(l_eff), Some(tau)) = (
+                    params.get("l_eff_um").and_then(|v| v.as_i64()),
+                    params.get("tau_offset_ns").and_then(|v| v.as_i64()),
+                ) {
+                    s.saved.gates.insert(gate_id, storage::GateParams {
+                        l_eff_um: l_eff as i32,
+                        tau_offset_ns: tau as i32,
+                    });
+                }
+            }
+        }
+    }
+    let _ = storage::save(&s.saved);
+    (StatusCode::OK, Json(serde_json::json!(s.saved)))
+}
+
+async fn api_get_status(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let runs = storage::list_runs();
+    let points_count = {
+        let s = state.session.lock().await;
+        s.points.len()
+    };
+    (StatusCode::OK, Json(serde_json::json!({
+        "ok": true,
+        "runs_count": runs.len(),
+        "points_count": points_count,
+    })))
+}
+
 // ── WebSocket（仅推送，server → client） ────────────────────────────────
 
 async fn ws_handler(
@@ -782,5 +867,605 @@ fn mqtt_event_to_json(e: &MqttEvent) -> String {
             "l_eff_um": l_eff_um,
             "tau_offset_ns": tau_offset_ns,
         }).to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use futures_util::StreamExt;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    /// Global mutex to serialize tests that read/write CWD-relative paths.
+    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// Guard that changes CWD to a temp dir and restores it on drop (even panic).
+    struct TempCwdGuard {
+        orig: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl TempCwdGuard {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir creation");
+            let orig = std::env::current_dir().expect("current_dir");
+            std::env::set_current_dir(dir.path()).expect("set_current_dir");
+            std::fs::create_dir_all("data/runs").expect("create data/runs");
+            Self { orig, _dir: dir }
+        }
+    }
+
+    impl Drop for TempCwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.orig);
+        }
+    }
+
+    /// Guard that changes CWD to a temp dir with a `static/` subdir
+    /// and restores CWD on drop.  The TempDir lives inside the guard
+    /// so the directory is not deleted until the guard is dropped.
+    struct StaticTestGuard {
+        orig: std::path::PathBuf,
+        _dir: tempfile::TempDir,
+    }
+
+    impl StaticTestGuard {
+        fn new(filename: &str, content: &str) -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let orig = std::env::current_dir().expect("current_dir");
+            std::env::set_current_dir(dir.path()).expect("set_current_dir");
+            std::fs::create_dir("static").expect("create static dir");
+            std::fs::write(format!("static/{}", filename), content)
+                .expect("write static file");
+            Self { orig, _dir: dir }
+        }
+    }
+
+    impl Drop for StaticTestGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.orig);
+        }
+    }
+
+    /// Lock CWD_LOCK recovering from poison (ignore poison, the guard
+    /// above ensures CWD is restored even on panic).
+    fn lock_cwd() -> std::sync::MutexGuard<'static, ()> {
+        CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    // ── Test helpers ──
+
+    fn test_router() -> (Router, broadcast::Sender<MqttEvent>) {
+        let (event_tx, _) = broadcast::channel(32);
+        let (cmd_tx, _) = mpsc::channel(32);
+        let app = router(event_tx.clone(), cmd_tx);
+        (app, event_tx)
+    }
+
+    fn test_router_with_cmd(
+    ) -> (
+        Router,
+        broadcast::Sender<MqttEvent>,
+        mpsc::Sender<MqttCommand>,
+    ) {
+        let (event_tx, _) = broadcast::channel(32);
+        let (cmd_tx, _) = mpsc::channel(32);
+        let app = router(event_tx.clone(), cmd_tx.clone());
+        (app, event_tx, cmd_tx)
+    }
+
+    async fn body_json(response: axum::response::Response) -> serde_json::Value {
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    // ── GET /api/runs returns JSON array of runs ──
+
+    #[tokio::test]
+    async fn test_get_runs_returns_json_array() {
+        let (app, _) = test_router();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/runs")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json = body_json(res).await;
+        assert!(json.get("runs").is_some(), "body must contain 'runs' key");
+        assert!(json["runs"].is_array(), "'runs' must be a JSON array");
+    }
+
+    // ── GET /api/runs/:id returns single run (200) or 404 ──
+
+    #[tokio::test]
+    async fn test_get_run_by_id_returns_404_for_nonexistent() {
+        let (app, _) = test_router();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/runs/nonexistent.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_get_run_by_id_returns_200_for_valid_id() {
+        let _guard = lock_cwd();
+        let _cwd = TempCwdGuard::new();
+
+        let fit = crate::calibration::FitResult {
+            l_eff_um: 10000.0,
+            tau_offset_ns: 0.0,
+            r_squared: 0.999,
+            residuals_us: vec![0.0],
+            outlier_indices: vec![],
+            warning: None,
+            diagnostics: None,
+        };
+        let fname = storage::save_run(0, &[], &fit).unwrap();
+
+        let (app, _) = test_router();
+        let uri = format!("/api/runs/{}", fname);
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri(&uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    // ── POST /api/runs creates new run ──
+
+    #[tokio::test]
+    async fn test_create_run_requires_fit_first() {
+        let (app, _) = test_router();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/runs")
+                    .method("POST")
+                    .header("content-type", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        // Without a prior fit, the endpoint should reject
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_create_run_saves_run() {
+        let _guard = lock_cwd();
+        let _cwd = TempCwdGuard::new();
+        let (_app, event_tx, cmd_tx) = test_router_with_cmd();
+
+        // We need a stateful app with fit data. Build one manually.
+        let state = Arc::new(AppState {
+            mqtt_events: event_tx,
+            cmd_tx,
+            session: Mutex::new(CalSession {
+                active_gate: 0,
+                points: vec![],
+                pending_h_mm: None,
+                pending_sample: None,
+                last_raw_dt: [(0, 0), (0, 0)],
+                last_raw_seq: [0, 0],
+                last_fit: Some(crate::calibration::FitResult {
+                    l_eff_um: 10230.0,
+                    tau_offset_ns: -150.0,
+                    r_squared: 0.9999,
+                    residuals_us: vec![0.1, -0.1],
+                    outlier_indices: vec![],
+                    warning: None,
+                    diagnostics: None,
+                }),
+                saved: storage::SavedCalibration::default(),
+                esp32_cal: [(10000, 0), (10000, 0)],
+            }),
+            has_pending: AtomicBool::new(false),
+            momentum: Mutex::new(crate::momentum::MomentumExperiment::new()),
+        });
+
+        let app = Router::new()
+            .route("/api/runs", get(api_get_runs).post(api_create_run))
+            .with_state(state);
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/runs")
+                    .method("POST")
+                    .header("content-type", "application/json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let json = body_json(res).await;
+        assert_eq!(json["ok"], true);
+    }
+
+    // ── GET /api/calibration returns calibration params ──
+
+    #[tokio::test]
+    async fn test_get_calibration_returns_default() {
+        let (app, _) = test_router();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/calibration")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json = body_json(res).await;
+        assert_eq!(json["version"], 1);
+        assert!(json["gates"].is_object());
+        assert!(json["gates"]["0"]["l_eff_um"].as_i64().is_some());
+    }
+
+    // ── POST /api/calibration updates calibration ──
+
+    #[tokio::test]
+    async fn test_update_calibration() {
+        let (app, _) = test_router();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/calibration")
+                    .method("POST")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"gates": {"0": {"l_eff_um": 12345, "tau_offset_ns": 50}}})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json = body_json(res).await;
+        assert_eq!(json["gates"]["0"]["l_eff_um"], 12345);
+        assert_eq!(json["gates"]["0"]["tau_offset_ns"], 50);
+    }
+
+    // ── GET /api/status returns system status ──
+
+    #[tokio::test]
+    async fn test_get_status_returns_ok() {
+        let (app, _) = test_router();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let json = body_json(res).await;
+        assert_eq!(json["ok"], serde_json::Value::Bool(true));
+        assert!(json.get("runs_count").is_some());
+        assert!(json.get("points_count").is_some());
+    }
+
+    // ── GET /nonexistent returns 404 ──
+
+    #[tokio::test]
+    async fn test_nonexistent_returns_404() {
+        let (app, _) = test_router();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/nonexistent")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    // ── Static files: GET / returns 200 with HTML content type ──
+
+    #[tokio::test]
+    async fn test_static_index_html() {
+        let _guard = lock_cwd();
+        let _cwd = StaticTestGuard::new("index.html", "<html></html>");
+        let (app, _) = test_router();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ct = res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.contains("text/html"),
+            "expected text/html, got: {}",
+            ct
+        );
+    }
+
+    // ── Static files: GET /static/app.js returns 200 with JS content type ──
+
+    #[tokio::test]
+    async fn test_static_app_js() {
+        let _guard = lock_cwd();
+        let _cwd = StaticTestGuard::new("app.js", "console.log('test');");
+        let (app, _) = test_router();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/static/app.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ct = res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            ct.contains("javascript")
+                || ct.contains("application/octet-stream"),
+            "expected javascript content type, got: {}",
+            ct
+        );
+    }
+
+    // ── WebSocket upgrade: GET /ws upgrades to WebSocket ──
+
+    #[tokio::test]
+    async fn test_ws_upgrade() {
+        let (app, _) = test_router();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let url = format!("ws://{}/ws", addr);
+        let (mut _ws, response) =
+            tokio_tungstenite::connect_async(&url)
+                .await
+                .expect("WS connect should succeed");
+        assert_eq!(
+            response.status(),
+            StatusCode::SWITCHING_PROTOCOLS,
+            "expected 101 Switching Protocols, got {}",
+            response.status()
+        );
+        let _ = _ws.close(None).await;
+    }
+
+    // ── WebSocket: connects and receives initial state ──
+
+    #[tokio::test]
+    async fn test_ws_connect_receives_init() {
+        let (app, _event_tx, _cmd_tx) = test_router_with_cmd();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // Give the server a moment to start
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let url = format!("ws://{}/ws", addr);
+        let (mut ws_stream, _) =
+            tokio_tungstenite::connect_async(&url)
+                .await
+                .expect("WS connect should succeed");
+
+        // The first message should be "init" with saved_calibration and runs
+        let msg = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            ws_stream.next(),
+        )
+        .await
+        .expect("timeout waiting for init")
+        .expect("stream ended before init")
+        .expect("websocket error on init");
+
+        match msg {
+            tokio_tungstenite::tungstenite::Message::Text(text) => {
+                let json: serde_json::Value =
+                    serde_json::from_str(&text).expect("init must be valid JSON");
+                assert_eq!(json["type"], "init");
+                assert!(
+                    json.get("saved_calibration").is_some(),
+                    "init must contain saved_calibration"
+                );
+                assert!(
+                    json.get("runs").is_some(),
+                    "init must contain runs"
+                );
+                assert!(
+                    json.get("esp32_cal").is_some(),
+                    "init must contain esp32_cal"
+                );
+            }
+            other => panic!("expected Text message, got: {:?}", other),
+        }
+
+        let _ = ws_stream.close(None).await;
+    }
+
+    // ── WebSocket: broadcasts speed events to client ──
+
+    #[tokio::test]
+    async fn test_ws_broadcasts_speed_event() {
+        let (app, event_tx, _cmd_tx) = test_router_with_cmd();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let url = format!("ws://{}/ws", addr);
+        let (mut ws_stream, _) =
+            tokio_tungstenite::connect_async(&url)
+                .await
+                .expect("WS connect should succeed");
+
+        // Drain the init message
+        let _init = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            ws_stream.next(),
+        )
+        .await
+        .expect("timeout waiting for init")
+        .expect("stream ended")
+        .expect("error on init");
+
+        // Send a temperature event (no special handling = clean verification)
+        event_tx
+            .send(MqttEvent::Temperature { temp_c: 25.5 })
+            .expect("event_tx send should succeed");
+
+        // Expect the event to arrive
+        let msg = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            ws_stream.next(),
+        )
+        .await
+        .expect("timeout waiting for broadcast")
+        .expect("stream ended before broadcast")
+        .expect("error on broadcast message");
+
+        match msg {
+            tokio_tungstenite::tungstenite::Message::Text(text) => {
+                let json: serde_json::Value =
+                    serde_json::from_str(&text).expect("broadcast must be valid JSON");
+                assert_eq!(json["type"], "temp");
+                assert!(
+                    (json["c"].as_f64().unwrap() - 25.5).abs() < 0.01,
+                    "expected temp_c 25.5, got {}",
+                    json["c"]
+                );
+            }
+            other => panic!("expected Text message, got: {:?}", other),
+        }
+
+        // Also test a speed event
+        event_tx
+            .send(MqttEvent::Speed {
+                gate_id: 1,
+                speed_ms: 2.34,
+                dt_us: 500,
+            })
+            .expect("event_tx send should succeed");
+
+        let msg = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            ws_stream.next(),
+        )
+        .await
+        .expect("timeout waiting for speed broadcast")
+        .expect("stream ended before speed broadcast")
+        .expect("error on speed broadcast message");
+
+        match msg {
+            tokio_tungstenite::tungstenite::Message::Text(text) => {
+                let json: serde_json::Value =
+                    serde_json::from_str(&text).expect("speed broadcast must be valid JSON");
+                // Could be live_speed or momentum_state depending on timing
+                // At minimum verify it parses as valid JSON
+                assert!(json.get("type").is_some());
+            }
+            other => panic!("expected Text message, got: {:?}", other),
+        }
+
+        let _ = ws_stream.close(None).await;
+    }
+
+    // ── WebSocket: client disconnect handled gracefully ──
+
+    #[tokio::test]
+    async fn test_ws_client_disconnect_handled() {
+        let (app, _event_tx, _cmd_tx) = test_router_with_cmd();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let url = format!("ws://{}/ws", addr);
+        let (mut ws_stream, _) =
+            tokio_tungstenite::connect_async(&url)
+                .await
+                .expect("WS connect should succeed");
+
+        // Drain init
+        let _init = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            ws_stream.next(),
+        )
+        .await
+        .expect("timeout waiting for init");
+
+        // Gracefully close from client side
+        ws_stream
+            .close(None)
+            .await
+            .expect("ws close should succeed");
+
+        // The server handler should break out of its loop cleanly.
+        // Brief pause to let the server task unwind.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // No assertion beyond "no panic on the server" — if the
+        // axum::serve future didn't panic, the disconnect was handled.
     }
 }

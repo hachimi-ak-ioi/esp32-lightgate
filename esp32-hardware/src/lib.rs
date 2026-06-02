@@ -46,7 +46,10 @@ pub static MQTT_ALIVE: AtomicU32 = AtomicU32::new(0);
 pub static DHT22_ALIVE: AtomicU32 = AtomicU32::new(0);
 
 pub mod calibration;
+#[cfg(feature = "hw-esp32")]
 pub mod dht22;
 pub mod gate;
+#[cfg(feature = "hw-esp32")]
 pub mod mqtt;
+#[cfg(feature = "hw-esp32")]
 pub mod ws2812;

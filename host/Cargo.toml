@@ -14,3 +14,9 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures-util = "0.3"
+
+[dev-dependencies]
+tower = "0.5"
+tokio-tungstenite = "0.24"
+tempfile = "3"
+http-body-util = "0.1"

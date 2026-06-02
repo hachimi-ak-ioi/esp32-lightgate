@@ -20,7 +20,7 @@ use esp_radio::wifi::scan::ScanConfig;
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{AuthenticationMethod, Config as WifiConfig, PowerSaveMode, Ssid, WifiController};
 use heapless::String as HString;
-use minimq::{ConfigBuilder, Publication, QoS, Session, TopicFilter};
+use minimq::{ConfigBuilder, Publication, QoS, Session, SubscriptionOptions, TopicFilter, Will};
 use static_cell::StaticCell;
 
 use crate::MQTT_ALIVE;
@@ -136,19 +136,35 @@ async fn wifi_scan(ctrl: &mut WifiController<'_>) {
 
 // ── MQTT 任务 ──────────────────────────────────────────────────────────
 
-/// 尝试关联 AP（含自动重试和 3 秒退避）
-async fn wifi_connect_and_wait(ctrl: &mut WifiController<'_>) {
+/// 尝试关联 AP（含自动重试和指数退避）。
+///
+/// `retry_count` 跟踪连续失败次数，用于计算退避延迟：
+///   delay = min(3 * 2^retry_count, 60) 秒
+/// 成功后将 `retry_count` 归零。
+async fn wifi_connect_and_wait(ctrl: &mut WifiController<'_>, retry_count: &mut u32) {
     wifi_connect(ctrl);
     loop {
         crate::MQTT_ALIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         match ctrl.connect_async().await {
             Ok(_) => {
+                *retry_count = 0;
                 esp_println::println!("[wifi] connected");
                 return;
             }
             Err(e) => {
-                esp_println::println!("[wifi] connect failed: {:?}, retry...", e);
-                Timer::after(Duration::from_secs(3)).await;
+                let delay_s = if *retry_count <= 4 {
+                        3u64 << *retry_count // 3, 6, 12, 24, 48
+                    } else {
+                        60
+                    };
+                *retry_count = retry_count.saturating_add(1);
+                esp_println::println!(
+                    "[wifi] connect failed: {:?}, retry #{}, waiting {}s...",
+                    e,
+                    retry_count,
+                    delay_s,
+                );
+                Timer::after(Duration::from_secs(delay_s)).await;
                 wifi_connect(ctrl);
             }
         }
@@ -185,7 +201,8 @@ pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'st
     wifi_scan(&mut controller).await;
 
     // ── 首次连接 ────────────────────────────────────────────────
-    wifi_connect_and_wait(&mut controller).await;
+    let mut wifi_retry = 0u32;
+    wifi_connect_and_wait(&mut controller, &mut wifi_retry).await;
     wait_for_network(&stack).await;
 
     let ip = stack.config_v4().unwrap().address.address();
@@ -203,7 +220,7 @@ pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'st
 
         if !controller.is_connected() {
             esp_println::println!("[wifi] DISCONNECTED, reconnecting...");
-            wifi_connect_and_wait(&mut controller).await;
+            wifi_connect_and_wait(&mut controller, &mut wifi_retry).await;
             wait_for_network(&stack).await;
 
             let ip = stack.config_v4().unwrap().address.address();
@@ -269,6 +286,26 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
         }
     };
     let mqtt_config = mqtt_config.keepalive_interval(10);
+
+    // ── Will 消息：broker 在设备异常断开时发布 retain 的 "offline" ──
+    let status_topic = topic("status");
+    let will = match Will::new(status_topic.as_str(), &b"offline"[..], &[]) {
+        Ok(w) => w.qos(QoS::AtMostOnce).retained(),
+        Err(e) => {
+            esp_println::println!("[mqtt] will construction error: {:?}", e);
+            socket.close();
+            return Err(());
+        }
+    };
+    let mqtt_config = match mqtt_config.will(will) {
+        Ok(c) => c,
+        Err(e) => {
+            esp_println::println!("[mqtt] will config error: {:?}", e);
+            socket.close();
+            return Err(());
+        }
+    };
+
     let mut mqtt = Session::new(mqtt_config);
 
     if let Err(e) = mqtt.connect(socket).await {
@@ -278,10 +315,23 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
     }
     esp_println::println!("[mqtt] MQTT connected");
 
-    // ── 订阅校准命令（精确 topic，minimq 可能不支持 # 通配符） ──
+    // ── 发布 online 状态（retain，broker 会在设备掉线后发布 will "offline"） ──
+    if let Err(e) = mqtt
+        .publish(
+            Publication::new(status_topic.as_str(), &b"online"[..])
+                .qos(QoS::AtMostOnce)
+                .retain(),
+        )
+        .await
+    {
+        esp_println::println!("[mqtt] online status publish error: {:?}", e);
+    }
+
+    // ── 订阅校准命令（cal/set 使用 QoS 1 保证投递，cal/get 允许丢失） ──
     let cal_set_topic = topic("cmd/cal/set");
     let cal_get_topic = topic("cmd/cal/get");
-    let set_filter = TopicFilter::new(cal_set_topic.as_str());
+    let set_filter = TopicFilter::new(cal_set_topic.as_str())
+        .options(SubscriptionOptions::default().maximum_qos(QoS::AtLeastOnce));
     let get_filter = TopicFilter::new(cal_get_topic.as_str());
     if let Err(e) = mqtt.subscribe(&[set_filter, get_filter], &[]).await {
         esp_println::println!("[mqtt] subscribe cmd error: {:?}", e);
@@ -290,61 +340,54 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
     esp_println::println!("[mqtt] subscribed to {} and {}", cal_set_topic.as_str(), cal_get_topic.as_str());
 
     // ── Actor 循环 ─────────────────────────────────────────────
-    // 每 100ms tick 一次：drive() 维持 keepalive + 收校准命令 → 检查信箱
+    // 设计目标：最低延迟（优先于最低 CPU 占用）。
+    //
+    // 常见方案的问题：
+    //   poll(200ms) → receive(100ms) → ... 最坏 300ms 周期
+    //   这导致 cal/get 一问一答的往返延迟可达 ~500ms，感官上"很慢"。
+    //
+    // 改用快速迭代：短 poll + 非阻塞 try_receive，单次循环 ≈ 50ms。
+    //   inbound 延迟 ≤ 50ms，outbound 延迟 ≈ 0（几乎立即发送）。
+    //   keepalive 由 poll() 内部维护（每 50ms 调用一次），10s 间隔绰绰有余。
     loop {
         MQTT_ALIVE.fetch_add(1, Ordering::Relaxed);
 
-        // poll() 会读 socket 收 inbound 消息（drive() 不读 socket），
-        // 加 200ms 超时交替处理 mailbox 的 outbound publish
-        let cal_msg: Option<(HString<64>, HString<64>)> = match with_timeout(Duration::from_millis(200), mqtt.poll()).await {
-            // poll() 返回 Ok(Some(msg)) — 收到 inbound publish
-            Ok(Ok(Some(msg))) => {
-                let topic_str = msg.topic();
-                let p_str = core::str::from_utf8(msg.payload()).unwrap_or("");
-                esp_println::println!("[mqtt] RECV topic={} payload={}", topic_str, p_str);
-                let mut t = HString::<64>::new();
-                if t.push_str(topic_str).is_err() {
-                    esp_println::println!("[mqtt] cmd topic truncated");
-                }
-                let mut p = HString::<64>::new();
-                if p.push_str(p_str).is_err() {
-                    esp_println::println!("[mqtt] cmd payload truncated");
-                }
-                Some((t, p))
+        // ── 收 inbound（校准命令） ──────────────────────────────
+        // poll() 驱动 TCP keepalive + 收订阅消息。
+        // 50ms 超时：如果网络无消息，快速回到 loop 继续处理 outbound。
+        if let Ok(Ok(Some(msg))) = with_timeout(Duration::from_millis(50), mqtt.poll()).await {
+            let topic_str = msg.topic();
+            let p_str = core::str::from_utf8(msg.payload()).unwrap_or("");
+            esp_println::println!("[mqtt] RECV topic={} payload={}", topic_str, p_str);
+            let mut t = HString::<64>::new();
+            if t.push_str(topic_str).is_err() {
+                esp_println::println!("[mqtt] cmd topic truncated");
             }
-            // poll() 返回 Ok(None) — 内部进度（keepalive 等），重试
-            Ok(Ok(None)) => None,
-            // poll() 超时 (200ms)
-            Err(_timeout) => None,
-            // poll() 返回 Err — 连接断开
-            Ok(Err(e)) => {
-                esp_println::println!("[mqtt] session error: {:?}", e);
+            let mut p = HString::<64>::new();
+            if p.push_str(p_str).is_err() {
+                esp_println::println!("[mqtt] cmd payload truncated");
+            }
+            handle_inbound_publish(&mut mqtt, &t, &p).await;
+        }
+
+        // ── 发 outbound（传感器事件） ────────────────────────────
+        // 非阻塞 drain：信箱中所有累积消息一次发完。
+        // 不存在"等 100ms 才发"的问题。
+        while let Ok(msg) = MQTT_MAILBOX.try_receive() {
+            if let Err(e) = mqtt
+                .publish(
+                    Publication::new(msg.topic.as_str(), msg.payload.as_bytes())
+                        .qos(QoS::AtMostOnce),
+                )
+                .await
+            {
+                esp_println::println!("[mqtt] publish error: {:?}", e);
                 return Err(());
             }
-        };
-
-        if let Some((ref topic, ref payload)) = cal_msg {
-            handle_inbound_publish(&mut mqtt, topic, payload).await;
+            esp_println::println!("[mqtt] published: {}", msg.topic);
         }
 
-        // with_timeout 保证即使无消息也能定期回到 drive()
-        // 100ms 超时而非 1s，减少传感器事件到 MQTT 发布的感测延迟
-        match with_timeout(Duration::from_millis(100), MQTT_MAILBOX.receive()).await {
-            Ok(msg) => {
-                if let Err(e) = mqtt
-                    .publish(
-                        Publication::new(msg.topic.as_str(), msg.payload.as_bytes())
-                            .qos(QoS::AtMostOnce),
-                    )
-                    .await
-                {
-                    esp_println::println!("[mqtt] publish error: {:?}", e);
-                    return Err(());
-                }
-                esp_println::println!("[mqtt] published: {}", msg.topic);
-            }
-            Err(_) => {} // timeout → 下一轮 loop，drive() 会处理 keepalive
-        }
+        // poll() 超时或返回 None → 本轮无 inbound，继续下一轮
     }
 }
 
@@ -408,7 +451,7 @@ where
     if let Err(e) = mqtt
         .publish(
             Publication::new(state_topic.as_str(), payload.as_str())
-                .qos(QoS::AtMostOnce),
+                .qos(QoS::AtLeastOnce),
         )
         .await
     {
@@ -509,4 +552,543 @@ fn write_int(s: &mut HString<32>, mut n: u32) {
         n /= 10;
     }
     s.push_str(core::str::from_utf8(&buf[i..]).unwrap()).ok();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::str::FromStr;
+
+    // ─── Helpers ──────────────────────────────────────────────────
+
+    fn topic_str(suffix: &str) -> String {
+        // `topic()` returns HString<64>; allocate a String for assertions.
+        topic(suffix).as_str().into()
+    }
+
+    fn h64(s: &str) -> HString<64> {
+        HString::from_str(s).unwrap()
+    }
+
+    fn h32(s: &str) -> HString<32> {
+        HString::from_str(s).unwrap()
+    }
+
+    // ─── Topic string construction ────────────────────────────────
+
+    #[test]
+    fn topic_has_correct_prefix() {
+        let t = topic_str("test/suffix");
+        assert!(t.starts_with("homeassistant/sensor/lightgate-"));
+        assert!(t.ends_with("/test/suffix"));
+    }
+
+    #[test]
+    fn topic_includes_device_nonce() {
+        let t = topic_str("foo");
+        assert!(t.contains("lightgate-a3f1"));
+    }
+
+    #[test]
+    fn topic_with_empty_suffix() {
+        let t = topic_str("");
+        assert!(t.ends_with("/"), "expected trailing slash, got: {t:?}");
+    }
+
+    #[test]
+    fn topic_cal_state() {
+        let t = topic_str("cal/state");
+        assert!(t.ends_with("/cal/state"));
+    }
+
+    #[test]
+    fn topic_cmd_cal_set() {
+        let t = topic_str("cmd/cal/set");
+        assert!(t.ends_with("/cmd/cal/set"));
+    }
+
+    #[test]
+    fn topic_fits_in_64_bytes() {
+        // Longest plausible suffix
+        let t = topic("gate0/speed/state");
+        assert!(t.len() <= 64, "topic length {} exceeds 64", t.len());
+    }
+
+    // ─── Speed event message serialization ────────────────────────
+
+    #[test]
+    fn fmt_speed_zero() {
+        assert_eq!(fmt_speed(0).as_str(), "0.00");
+    }
+
+    #[test]
+    fn fmt_speed_typical() {
+        // 1234 mm/s -> 1.23 m/s  (234 + 5 = 239, /10 = 23)
+        assert_eq!(fmt_speed(1234).as_str(), "1.23");
+    }
+
+    #[test]
+    fn fmt_speed_rounds_up_at_999_mm_s() {
+        // 1999 mm/s: m_s=1, cm=(999+5)/10=100 -> wraps: cm=0, m_s=2
+        assert_eq!(fmt_speed(1999).as_str(), "2.00");
+    }
+
+    #[test]
+    fn fmt_speed_exact_one_mps() {
+        assert_eq!(fmt_speed(1000).as_str(), "1.00");
+    }
+
+    #[test]
+    fn fmt_speed_five_mps() {
+        assert_eq!(fmt_speed(5000).as_str(), "5.00");
+    }
+
+    #[test]
+    fn fmt_speed_small() {
+        assert_eq!(fmt_speed(5).as_str(), "0.00");
+    }
+
+    #[test]
+    fn fmt_speed_fifty_mm_s() {
+        assert_eq!(fmt_speed(50).as_str(), "0.05");
+    }
+
+    #[test]
+    fn fmt_speed_large() {
+        assert_eq!(fmt_speed(9999).as_str(), "10.00");
+    }
+
+    // ─── DT (遮光时长) message serialization ──────────────────────
+
+    #[test]
+    fn fmt_dt_zero() {
+        assert_eq!(fmt_dt(0).as_str(), "0.000");
+    }
+
+    #[test]
+    fn fmt_dt_typical() {
+        // 1234 us -> 1.234 ms
+        assert_eq!(fmt_dt(1234).as_str(), "1.234");
+    }
+
+    #[test]
+    fn fmt_dt_exact_one_ms() {
+        assert_eq!(fmt_dt(1000).as_str(), "1.000");
+    }
+
+    #[test]
+    fn fmt_dt_five_ms() {
+        assert_eq!(fmt_dt(5000).as_str(), "5.000");
+    }
+
+    #[test]
+    fn fmt_dt_sub_one_ms() {
+        assert_eq!(fmt_dt(5).as_str(), "0.005");
+    }
+
+    #[test]
+    fn fmt_dt_large() {
+        // 12345 us -> 12.345 ms
+        assert_eq!(fmt_dt(12345).as_str(), "12.345");
+    }
+
+    // ─── Environment (temperature / humidity) serialization ───────
+
+    #[test]
+    fn fmt_x10_positive() {
+        // 255 -> "25.5"
+        assert_eq!(fmt_x10(255).as_str(), "25.5");
+    }
+
+    #[test]
+    fn fmt_x10_negative() {
+        // -55 -> "-5.5"
+        assert_eq!(fmt_x10(-55).as_str(), "-5.5");
+    }
+
+    #[test]
+    fn fmt_x10_zero() {
+        assert_eq!(fmt_x10(0).as_str(), "0.0");
+    }
+
+    #[test]
+    fn fmt_x10_integer() {
+        assert_eq!(fmt_x10(300).as_str(), "30.0");
+        assert_eq!(fmt_x10(-100).as_str(), "-10.0");
+    }
+
+    #[test]
+    fn fmt_x10_fractional() {
+        assert_eq!(fmt_x10(231).as_str(), "23.1");
+        assert_eq!(fmt_x10(239).as_str(), "23.9");
+    }
+
+    #[test]
+    fn fmt_x10_negative_fractional() {
+        assert_eq!(fmt_x10(-231).as_str(), "-23.1");
+    }
+
+    // ─── Combined format_speed_dt ──────────────────────────────────
+
+    #[test]
+    fn format_speed_dt_typical() {
+        assert_eq!(format_speed_dt(1234, 5678).as_str(), "1.23,5.678");
+    }
+
+    #[test]
+    fn format_speed_dt_zero() {
+        assert_eq!(format_speed_dt(0, 0).as_str(), "0.00,0.000");
+    }
+
+    #[test]
+    fn format_speed_dt_round_numbers() {
+        assert_eq!(format_speed_dt(1000, 1000).as_str(), "1.00,1.000");
+    }
+
+    // ─── Calibration ACK message formatting ───────────────────────
+    // ACK payload format: "{gate_id},{l_eff_um},{tau_offset_ns}"
+    // Mirrors the format produced by publish_cal_state().
+
+    fn format_cal_ack(gate_id: usize, l_eff_um: i32, tau_offset_ns: i32) -> HString<64> {
+        let mut payload = HString::<64>::new();
+        core::fmt::write(&mut payload, format_args!("{},{},{}", gate_id, l_eff_um, tau_offset_ns))
+            .ok();
+        payload
+    }
+
+    #[test]
+    fn cal_ack_default() {
+        let ack = format_cal_ack(0, 10000, 0);
+        assert_eq!(ack.as_str(), "0,10000,0");
+    }
+
+    #[test]
+    fn cal_ack_gate1() {
+        let ack = format_cal_ack(1, 15000, -500);
+        assert_eq!(ack.as_str(), "1,15000,-500");
+    }
+
+    #[test]
+    fn cal_ack_with_large_values() {
+        let ack = format_cal_ack(0, 99999, 999999);
+        assert_eq!(ack.as_str(), "0,99999,999999");
+    }
+
+    #[test]
+    fn cal_ack_with_negative_tau() {
+        let ack = format_cal_ack(0, 10000, -123);
+        assert_eq!(ack.as_str(), "0,10000,-123");
+    }
+
+    // ─── Calibration command parsing (CSV format) ─────────────────
+
+    #[test]
+    fn parse_cal_set_valid() {
+        let result = parse_cal_set("0,10000,500").unwrap();
+        assert_eq!(result, (0, 10000, 500));
+    }
+
+    #[test]
+    fn parse_cal_set_gate1() {
+        let result = parse_cal_set("1,20000,-100").unwrap();
+        assert_eq!(result, (1, 20000, -100));
+    }
+
+    #[test]
+    fn parse_cal_set_with_spaces() {
+        let result = parse_cal_set(" 0 , 15000 , 0 ").unwrap();
+        assert_eq!(result, (0, 15000, 0));
+    }
+
+    #[test]
+    fn parse_cal_set_not_enough_fields() {
+        assert!(parse_cal_set("0,10000").is_none());
+        assert!(parse_cal_set("0").is_none());
+    }
+
+    #[test]
+    fn parse_cal_set_non_numeric() {
+        assert!(parse_cal_set("abc,10000,0").is_none());
+        assert!(parse_cal_set("0,abc,0").is_none());
+        assert!(parse_cal_set("0,10000,abc").is_none());
+    }
+
+    #[test]
+    fn parse_cal_set_empty_string() {
+        assert!(parse_cal_set("").is_none());
+    }
+
+    #[test]
+    fn parse_cal_set_extra_fields_ignored() {
+        // Extra fields after the third are ignored by split
+        let result = parse_cal_set("0,10000,0,extra").unwrap();
+        assert_eq!(result, (0, 10000, 0));
+    }
+
+    #[test]
+    fn parse_cal_set_negative_values() {
+        let result = parse_cal_set("0,-5000,-999").unwrap();
+        assert_eq!(result, (0, -5000, -999));
+    }
+
+    // ─── Publish queue operations ─────────────────────────────────
+
+    #[test]
+    fn queue_starts_empty() {
+        // Drain any residual messages from other tests
+        while MQTT_MAILBOX.try_receive().is_ok() {}
+        assert!(MQTT_MAILBOX.is_empty());
+        assert_eq!(MQTT_MAILBOX.len(), 0);
+        assert!(!MQTT_MAILBOX.is_full());
+    }
+
+    #[test]
+    fn queue_push_and_pop_single() {
+        while MQTT_MAILBOX.try_receive().is_ok() {}
+
+        let msg = MqttPublish {
+            topic: h64("test/topic"),
+            payload: h32("hello"),
+        };
+        assert!(MQTT_MAILBOX.try_send(msg).is_ok());
+        assert_eq!(MQTT_MAILBOX.len(), 1);
+        assert!(!MQTT_MAILBOX.is_empty());
+
+        let popped = MQTT_MAILBOX.try_receive().unwrap();
+        assert_eq!(popped.topic.as_str(), "test/topic");
+        assert_eq!(popped.payload.as_str(), "hello");
+        assert!(MQTT_MAILBOX.is_empty());
+    }
+
+    #[test]
+    fn queue_fifo_order() {
+        while MQTT_MAILBOX.try_receive().is_ok() {}
+
+        MQTT_MAILBOX
+            .try_send(MqttPublish {
+                topic: h64("first"),
+                payload: h32("1"),
+            })
+            .ok();
+        MQTT_MAILBOX
+            .try_send(MqttPublish {
+                topic: h64("second"),
+                payload: h32("2"),
+            })
+            .ok();
+
+        assert_eq!(
+            MQTT_MAILBOX.try_receive().unwrap().topic.as_str(),
+            "first"
+        );
+        assert_eq!(
+            MQTT_MAILBOX.try_receive().unwrap().topic.as_str(),
+            "second"
+        );
+        assert!(MQTT_MAILBOX.is_empty());
+    }
+
+    #[test]
+    fn queue_empty_receive_fails() {
+        while MQTT_MAILBOX.try_receive().is_ok() {}
+        assert!(MQTT_MAILBOX.try_receive().is_err());
+    }
+
+    // ─── Queue full behavior ──────────────────────────────────────
+
+    #[test]
+    fn queue_rejects_when_full() {
+        while MQTT_MAILBOX.try_receive().is_ok() {}
+
+        // Fill to capacity (8)
+        for i in 0..8 {
+            let msg = MqttPublish {
+                topic: h64(&format!("topic/{i}")),
+                payload: h32("p"),
+            };
+            assert!(
+                MQTT_MAILBOX.try_send(msg).is_ok(),
+                "try_send failed at index {i}"
+            );
+        }
+        assert!(MQTT_MAILBOX.is_full());
+        assert_eq!(MQTT_MAILBOX.len(), 8);
+
+        // Next send should fail
+        let overflow = MqttPublish {
+            topic: h64("overflow"),
+            payload: h32("x"),
+        };
+        assert!(MQTT_MAILBOX.try_send(overflow).is_err());
+        assert!(MQTT_MAILBOX.is_full());
+    }
+
+    #[test]
+    fn queue_full_then_drain_allows_push() {
+        while MQTT_MAILBOX.try_receive().is_ok() {}
+
+        // Fill
+        for _ in 0..8 {
+            let msg = MqttPublish {
+                topic: h64("t"),
+                payload: h32("p"),
+            };
+            let _ = MQTT_MAILBOX.try_send(msg);
+        }
+        assert!(MQTT_MAILBOX.is_full());
+
+        // Drain one
+        let _ = MQTT_MAILBOX.try_receive();
+        assert_eq!(MQTT_MAILBOX.len(), 7);
+        assert!(!MQTT_MAILBOX.is_full());
+
+        // Can push again
+        let msg = MqttPublish {
+            topic: h64("recovered"),
+            payload: h32("ok"),
+        };
+        assert!(MQTT_MAILBOX.try_send(msg).is_ok());
+        assert_eq!(MQTT_MAILBOX.len(), 8);
+    }
+
+    // ─── WiFi credential storage parsing ─────────────────────────
+
+    #[test]
+    fn wifi_ssid_non_empty() {
+        assert!(!WIFI_SSID.is_empty());
+        assert!(
+            WIFI_SSID.len() <= 32,
+            "SSID exceeds 32-char IEEE 802.11 limit"
+        );
+    }
+
+    #[test]
+    fn wifi_password_non_empty() {
+        assert!(!WIFI_PASS.is_empty());
+    }
+
+    #[test]
+    fn broker_host_valid_ipv4() {
+        assert!(!BROKER_HOST.is_empty());
+        let octets: Vec<&str> = BROKER_HOST.split('.').collect();
+        assert_eq!(octets.len(), 4, "expected 4 octets, got: {BROKER_HOST}");
+        for octet in &octets {
+            let val: u8 = octet.parse().expect("invalid IP octet");
+            assert!(val <= 255);
+        }
+    }
+
+    #[test]
+    fn broker_port_in_range() {
+        assert!(BROKER_PORT > 0, "port must be > 0");
+        assert!(BROKER_PORT <= 65535, "port must be <= 65535");
+    }
+
+    #[test]
+    fn device_nonce_is_hex_string() {
+        assert!(!DEVICE_NONCE.is_empty());
+        for ch in DEVICE_NONCE.chars() {
+            assert!(ch.is_ascii_hexdigit(), "non-hex char in nonce: {ch}");
+        }
+    }
+
+    /// Helper: parse "ssid,password" credential format.
+    fn parse_wifi_creds(input: &str) -> Option<(&str, &str)> {
+        let mut parts = input.trim().splitn(2, ',');
+        let ssid = parts.next()?.trim();
+        let password = parts.next()?.trim();
+        if ssid.is_empty() {
+            return None;
+        }
+        Some((ssid, password))
+    }
+
+    #[test]
+    fn parse_wifi_creds_valid() {
+        let (ssid, pass) = parse_wifi_creds("mywifi,mypassword").unwrap();
+        assert_eq!(ssid, "mywifi");
+        assert_eq!(pass, "mypassword");
+    }
+
+    #[test]
+    fn parse_wifi_creds_no_comma() {
+        assert!(parse_wifi_creds("mywifi").is_none());
+    }
+
+    #[test]
+    fn parse_wifi_creds_empty_ssid() {
+        assert!(parse_wifi_creds(",password").is_none());
+    }
+
+    #[test]
+    fn parse_wifi_creds_trims_whitespace() {
+        let (ssid, pass) = parse_wifi_creds("  ssid  ,  pass  ").unwrap();
+        assert_eq!(ssid, "ssid");
+        assert_eq!(pass, "pass");
+    }
+
+    #[test]
+    fn parse_wifi_creds_extra_commas() {
+        // splitn(2, ',') means only the first comma is the separator
+        let (ssid, pass) = parse_wifi_creds("ssid,pass,with,commas").unwrap();
+        assert_eq!(ssid, "ssid");
+        assert_eq!(pass, "pass,with,commas");
+    }
+
+    // ─── MqttPublish struct construction ──────────────────────────
+
+    #[test]
+    fn mqtt_publish_construct() {
+        let msg = MqttPublish {
+            topic: h64("homeassistant/sensor/lightgate-a3f1/speed/state"),
+            payload: h32("1.23,5.678"),
+        };
+        assert_eq!(
+            msg.topic.as_str(),
+            "homeassistant/sensor/lightgate-a3f1/speed/state"
+        );
+        assert_eq!(msg.payload.as_str(), "1.23,5.678");
+    }
+
+    #[test]
+    fn mqtt_publish_max_topic_length() {
+        // 64-byte topic should fit
+        let long_topic = "homeassistant/sensor/lightgate-a3f1/cal/state";
+        assert!(long_topic.len() <= 64);
+        let msg = MqttPublish {
+            topic: h64(long_topic),
+            payload: h32("0,10000,0"),
+        };
+        assert_eq!(msg.topic.as_str(), long_topic);
+    }
+
+    // ─── write_int helper ─────────────────────────────────────────
+
+    #[test]
+    fn write_int_zero() {
+        let mut s = HString::<32>::new();
+        write_int(&mut s, 0);
+        assert_eq!(s.as_str(), "0");
+    }
+
+    #[test]
+    fn write_int_single_digit() {
+        let mut s = HString::<32>::new();
+        write_int(&mut s, 5);
+        assert_eq!(s.as_str(), "5");
+    }
+
+    #[test]
+    fn write_int_multi_digit() {
+        let mut s = HString::<32>::new();
+        write_int(&mut s, 12345);
+        assert_eq!(s.as_str(), "12345");
+    }
+
+    #[test]
+    fn write_int_max_u32() {
+        let mut s = HString::<32>::new();
+        write_int(&mut s, u32::MAX);
+        assert_eq!(s.as_str(), "4294967295");
+    }
 }

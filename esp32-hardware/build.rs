@@ -1,7 +1,12 @@
 fn main() {
-    linker_be_nice();
-    // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
-    println!("cargo:rustc-link-arg=-Tlinkall.x");
+    let target = std::env::var("TARGET").unwrap_or_default();
+
+    // ESP32-specific: only emit linker magic when targeting RISC-V or Xtensa.
+    if target.contains("riscv32") || target.contains("xtensa") {
+        linker_be_nice();
+        // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
+        println!("cargo:rustc-link-arg=-Tlinkall.x");
+    }
 }
 
 fn linker_be_nice() {
