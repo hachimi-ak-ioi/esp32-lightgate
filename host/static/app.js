@@ -33,14 +33,21 @@ async function api(path, body) {
       headers: { 'content-type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
     });
+    if (!r.ok) {
+      const text = await r.text().catch(() => '');
+      throw new Error(`HTTP ${r.status}: ${text}`);
+    }
     return await r.json();
   } catch (e) {
     console.error('api error', path, e);
-    return { ok: false, msg: String(e) };
+    return { ok: false, msg: String(e.message || e) };
   }
 }
 
 async function readySample() {
+  if (selectedGate === null || selectedGate === undefined) {
+    showToast('请先选择光电门', true); return;
+  }
   const h = parseFloat(document.getElementById('h-input').value);
   if (!h || h < 10) { showToast('请输入有效高度 (≥10mm)', true); return; }
   const gate = selectedGate;
@@ -120,6 +127,7 @@ function queryESP32() {
 function loadRun(filename) {
   api('/api/cal/load_run', { path: filename }).then(r => {
     if (r.ok) {
+      pendingCaptured = null;
       document.getElementById('step-gate').style.display = 'none';
       document.getElementById('step-collect').style.display = 'block';
       selectedGate = r.gate;
@@ -130,14 +138,21 @@ function loadRun(filename) {
       tbody.innerHTML = '';
       for (const p of r.points) {
         const row = tbody.insertRow();
+        const dtVal = p.dt_meas_us != null ? p.dt_meas_us : p.dt_us;
+        const vMeas = p.v_meas_ms != null ? p.v_meas_ms.toFixed(3) : '--';
+        const vTrue = p.v_true_ms != null ? p.v_true_ms.toFixed(3) : '--';
         const cells = [
           tbody.rows.length, p.h_mm,
-          p.v_meas_ms.toFixed(3), p.v_true_ms.toFixed(3),
-          p.dt_meas_us.toFixed(1), '--',
+          vMeas, vTrue,
+          (dtVal != null ? dtVal.toFixed(1) : '--'), '--',
         ];
         cells.forEach(c => { const td = row.insertCell(); td.textContent = c; });
       }
-      if (r.result) showFitResult(r.result);
+      if (r.result) {
+        showFitResult(r.result);
+      } else {
+        document.getElementById('step-results').style.display = 'none';
+      }
       document.getElementById('btn-fit').disabled = (r.points.length < 2);
     } else {
       showToast(r.msg || '加载失败', true);
@@ -189,7 +204,7 @@ function updateSpeed(gate, speed_ms, dt_us) {
   const speedEl = document.getElementById(`speed-${gate}`);
   const dtEl = document.getElementById(`dt-${gate}`);
   if (speedEl) speedEl.textContent = speed_ms > 0 ? speed_ms.toFixed(2) : '--.--';
-  if (dtEl && dt_us > 0) dtEl.textContent = dt_us;
+  if (dtEl) dtEl.textContent = dt_us;
 }
 
 function updateTemp(c) { const el = document.getElementById('temp'); if (el) el.textContent = c.toFixed(1); }
@@ -200,12 +215,14 @@ function updateCalState(gate, lEff, tau) {
   const tauEl = document.getElementById(`cal-tau-${gate}`);
   if (lEl) lEl.textContent = (lEff / 1000).toFixed(2);
   if (tauEl) tauEl.textContent = tau;
-  // 显示两个门的校准状态
+  // 显示两个门的校准状态（仅在具备 cal-status 元素的页面生效）
+  const calStatus = document.getElementById('cal-status');
+  if (!calStatus) return;
   const g0l = (document.getElementById('cal-l-0')?.textContent || '10.00');
   const g0t = (document.getElementById('cal-tau-0')?.textContent || '0');
   const g1l = (document.getElementById('cal-l-1')?.textContent || '10.00');
   const g1t = (document.getElementById('cal-tau-1')?.textContent || '0');
-  document.getElementById('cal-status').textContent =
+  calStatus.textContent =
     `Gate0: L=${g0l}mm τ=${g0t}ns  Gate1: L=${g1l}mm τ=${g1t}ns`;
 }
 
@@ -234,24 +251,45 @@ let pendingCaptured = null;
 
 function selectGate(gate) {
   selectedGate = gate;
+  pendingCaptured = null;
   document.getElementById('active-gate-label').textContent = `Gate ${gate}`;
   document.getElementById('step-gate').style.display = 'none';
   document.getElementById('step-collect').style.display = 'block';
+  // 重置数据收集 UI
+  document.getElementById('points-body').innerHTML = '';
+  document.getElementById('point-count').textContent = '0';
+  document.getElementById('step-results').style.display = 'none';
+  document.getElementById('live-sample').style.display = 'none';
+  document.getElementById('btn-fit').disabled = true;
 }
 
 function showCapturedSample(msg) {
-  document.getElementById('btn-ready').disabled = false;
-  document.getElementById('btn-ready').textContent = '🎯 就绪 - 等待物体通过';
+  const btnReady = document.getElementById('btn-ready');
+  const liveSample = document.getElementById('live-sample');
+  // 仅在 calibrate.html 页面有效，仪表盘安全跳过
+  if (!btnReady || !liveSample) return;
 
-  document.getElementById('live-sample').style.display = 'block';
-  document.getElementById('sv-meas').textContent = msg.v_meas_ms.toFixed(3);
-  document.getElementById('sv-true').textContent = msg.v_true_ms.toFixed(3);
-  document.getElementById('sv-dt').textContent = msg.dt_us.toFixed(1);
+  btnReady.disabled = false;
+  btnReady.textContent = '🎯 就绪 - 等待物体通过';
+
+  liveSample.style.display = 'block';
+  const svMeas = document.getElementById('sv-meas');
+  const svTrue = document.getElementById('sv-true');
+  const svDt = document.getElementById('sv-dt');
+  if (svMeas) svMeas.textContent = msg.v_meas_ms.toFixed(3);
+  if (svTrue) svTrue.textContent = msg.v_true_ms.toFixed(3);
+  if (svDt) svDt.textContent = msg.dt_us.toFixed(1);
 
   const dev = ((msg.v_meas_ms - msg.v_true_ms) / msg.v_true_ms * 100);
   const devEl = document.getElementById('sv-deviation');
-  devEl.textContent = `${dev >= 0 ? '+' : ''}${dev.toFixed(2)}%`;
-  devEl.style.color = Math.abs(dev) < 5 ? '#7ee787' : '#f85149';
+  if (devEl) {
+    devEl.textContent = `${dev >= 0 ? '+' : ''}${dev.toFixed(2)}%`;
+    devEl.style.color = Math.abs(dev) < 5 ? '#7ee787' : '#f85149';
+  }
+
+  // 更新点计数（非确认提交前预览）
+  const pointCount = document.getElementById('point-count');
+  if (pointCount && msg.count) pointCount.textContent = msg.count;
 
   pendingCaptured = msg;
 }
@@ -312,18 +350,23 @@ function showFitResult(r) {
 
   // 更新残差
   const tbody = document.getElementById('points-body');
-  for (let i = 0; i < r.residuals_us.length && i < tbody.rows.length; i++) {
-    tbody.rows[i].cells[5].textContent = r.residuals_us[i].toFixed(2);
+  if (tbody) {
+    for (let i = 0; i < r.residuals_us.length && i < tbody.rows.length; i++) {
+      const cell = tbody.rows[i].cells[5];
+      if (cell) cell.textContent = r.residuals_us[i].toFixed(2);
+    }
   }
 
   // 残差图
-  if (fitChart) {
+  if (fitChart && tbody) {
     const points = [];
     const linePoints = [];
     for (let i = 0; i < tbody.rows.length; i++) {
       const vTrue = parseFloat(tbody.rows[i].cells[3].textContent);
       const dt = parseFloat(tbody.rows[i].cells[4].textContent);
-      points.push({ x: 1 / vTrue, y: dt });
+      if (isFinite(vTrue) && isFinite(dt) && vTrue > 0) {
+        points.push({ x: 1 / vTrue, y: dt });
+      }
     }
     if (points.length >= 2) {
       const xs = points.map(p => p.x);
@@ -368,6 +411,6 @@ function showToast(msg, isError) {
 
 // ── 启动 ──────────────────────────────────────────────────────────────
 window.addEventListener('DOMContentLoaded', () => {
-  initFitChart();
+  try { initFitChart(); } catch (e) { console.error('Chart init failed', e); }
   connectWS();
 });

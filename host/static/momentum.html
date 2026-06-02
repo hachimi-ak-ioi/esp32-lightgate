@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>动量守恒实验 — LightGate</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<main class="container">
+  <header>
+    <h1>⚖️ 动量守恒实验</h1>
+    <div class="status-bar">
+      <span id="mqtt-status" class="status-dot status-unknown">MQTT 未知</span>
+      <span id="phase-indicator" class="phase-badge phase-idle">⚪ 未开始</span>
+      <a href="/" class="btn btn-sm">← 返回仪表盘</a>
+    </div>
+  </header>
+
+  <!-- ── 1. 实验配置 ── -->
+  <div class="card" id="card-config">
+    <h2>📋 实验配置</h2>
+    <div class="config-row">
+      <div class="form-group">
+        <label for="m1-input">滑块 1 质量 m₁ (g)</label>
+        <input type="number" id="m1-input" value="150" min="1" max="5000" step="1">
+      </div>
+      <div class="form-group">
+        <label for="m2-input">滑块 2 质量 m₂ (g)</label>
+        <input type="number" id="m2-input" value="150" min="1" max="5000" step="1">
+      </div>
+      <div class="form-group config-btns">
+        <button class="btn btn-primary btn-lg" id="btn-start" onclick="startExperiment()">
+          🚀 开始实验
+        </button>
+        <button class="btn btn-lg" id="btn-reset" onclick="resetExperiment()" disabled>
+          🔄 重置
+        </button>
+      </div>
+    </div>
+    <div class="config-hint">
+      Gate0 → 滑块 m₁　·　Gate1 → 滑块 m₂
+      &nbsp;|&nbsp; 每个滑块有 2 个遮光条，每次通过光电门产生 2 次遮断 → 自动配对取平均
+    </div>
+  </div>
+
+  <!-- ── 2. 实时数据 ── -->
+  <div class="card" id="card-data">
+    <h2>📊 实时数据 <span class="data-summary" id="data-summary">——</span></h2>
+    <div class="speed-panels">
+      <!-- 滑块 1 (m₁, Gate0) -->
+      <div class="slider-panel" id="panel-m1">
+        <div class="slider-header">滑块 1 <span class="slider-mass" id="mass-label-1">m₁=150g</span></div>
+        <div class="slider-gate">← Gate 0</div>
+        <div class="speed-rows">
+          <div class="speed-row" id="row-v1">
+            <span class="speed-label">v₁ 碰前</span>
+            <span class="speed-num" id="val-v1">——</span>
+            <span class="speed-unit">m/s</span>
+            <button class="btn btn-sm sign-btn" id="sign-v1" onclick="toggleSign('v1')" disabled>+</button>
+            <input class="override-input" id="ovr-v1" type="number" step="0.001" min="0.001" placeholder="手动填入">
+            <button class="btn btn-sm override-btn" id="ovrbtn-v1" onclick="setOverride('v1')" disabled>设置</button>
+          </div>
+          <div class="speed-row" id="row-v1p">
+            <span class="speed-label">v₁' 碰后</span>
+            <span class="speed-num" id="val-v1p">——</span>
+            <span class="speed-unit">m/s</span>
+            <button class="btn btn-sm sign-btn" id="sign-v1p" onclick="toggleSign('v1p')" disabled>+</button>
+            <input class="override-input" id="ovr-v1p" type="number" step="0.001" min="0.001" placeholder="手动填入">
+            <button class="btn btn-sm override-btn" id="ovrbtn-v1p" onclick="setOverride('v1p')" disabled>设置</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 滑块 2 (m₂, Gate1) -->
+      <div class="slider-panel" id="panel-m2">
+        <div class="slider-header">滑块 2 <span class="slider-mass" id="mass-label-2">m₂=150g</span></div>
+        <div class="slider-gate">← Gate 1</div>
+        <div class="speed-rows">
+          <div class="speed-row" id="row-v2">
+            <span class="speed-label">v₂ 碰前</span>
+            <span class="speed-num" id="val-v2">——</span>
+            <span class="speed-unit">m/s</span>
+            <button class="btn btn-sm sign-btn" id="sign-v2" onclick="toggleSign('v2')" disabled>+</button>
+            <input class="override-input" id="ovr-v2" type="number" step="0.001" min="0.001" placeholder="手动填入">
+            <button class="btn btn-sm override-btn" id="ovrbtn-v2" onclick="setOverride('v2')" disabled>设置</button>
+          </div>
+          <div class="speed-row" id="row-v2p">
+            <span class="speed-label">v₂' 碰后</span>
+            <span class="speed-num" id="val-v2p">——</span>
+            <span class="speed-unit">m/s</span>
+            <button class="btn btn-sm sign-btn" id="sign-v2p" onclick="toggleSign('v2p')" disabled>+</button>
+            <input class="override-input" id="ovr-v2p" type="number" step="0.001" min="0.001" placeholder="手动填入">
+            <button class="btn btn-sm override-btn" id="ovrbtn-v2p" onclick="setOverride('v2p')" disabled>设置</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ── 3. 动量守恒验证 ── -->
+  <div class="card" id="card-momentum">
+    <h2>⚖️ 动量守恒验证</h2>
+
+    <div class="momentum-grid">
+      <!-- 碰撞前 -->
+      <div class="momentum-side">
+        <div class="momentum-title">碰撞前</div>
+        <div class="momentum-eqn" id="eqn-before">m₁v₁ + m₂v₂</div>
+        <div class="momentum-detail" id="detail-before">——</div>
+        <div class="momentum-result" id="p-before">——</div>
+        <div class="momentum-unit">kg·m/s</div>
+      </div>
+
+      <!-- 碰撞后 -->
+      <div class="momentum-side">
+        <div class="momentum-title">碰撞后</div>
+        <div class="momentum-eqn" id="eqn-after">m₁v₁' + m₂v₂'</div>
+        <div class="momentum-detail" id="detail-after">——</div>
+        <div class="momentum-result" id="p-after">——</div>
+        <div class="momentum-unit">kg·m/s</div>
+      </div>
+    </div>
+
+    <!-- 误差 -->
+    <div class="error-display" id="error-display" style="display:none">
+      <div class="error-bar-wrap">
+        <div class="error-bar-label">p<sub>前</sub></div>
+        <div class="error-bar-track">
+          <div class="error-bar-fill" id="bar-before"></div>
+        </div>
+        <div class="error-bar-val" id="bar-val-before">——</div>
+      </div>
+      <div class="error-bar-wrap">
+        <div class="error-bar-label">p<sub>后</sub></div>
+        <div class="error-bar-track">
+          <div class="error-bar-fill" id="bar-after"></div>
+        </div>
+        <div class="error-bar-val" id="bar-val-after">——</div>
+      </div>
+      <div class="error-message" id="error-msg">——</div>
+    </div>
+  </div>
+
+  <!-- ── 4. 事件日志 ── -->
+  <div class="card" id="card-log">
+    <h2>📜 实验事件</h2>
+    <div class="log-container" id="log-container">
+      <div class="log-empty">等待实验开始...</div>
+    </div>
+  </div>
+</main>
+
+<script src="/static/momentum.js"></script>
+</body>
+</html>

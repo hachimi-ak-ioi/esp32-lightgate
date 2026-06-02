@@ -48,7 +48,7 @@ pub async fn start(
     broadcast::Sender<MqttEvent>,
     mpsc::Sender<MqttCommand>,
 ) {
-    let (event_tx, _) = broadcast::channel::<MqttEvent>(256);
+    let (event_tx, _) = broadcast::channel::<MqttEvent>(512);
     let (cmd_tx, cmd_rx) = mpsc::channel::<MqttCommand>(32);
 
     let event_tx_clone = event_tx.clone();
@@ -89,9 +89,11 @@ async fn mqtt_loop(
             format!("{prefix}/cal/state"),
         ];
         for t in &sub_topics {
-            client.subscribe(t, QoS::AtMostOnce).await.ok();
+            match client.subscribe(t, QoS::AtMostOnce).await {
+                Ok(_) => tracing::info!("subscribed: {t}"),
+                Err(e) => tracing::warn!("failed to subscribe {t}: {e}"),
+            }
         }
-        tracing::info!("subscribed to {} topics", sub_topics.len());
 
         let client = Arc::new(client);
 
@@ -157,60 +159,68 @@ async fn mqtt_loop(
 fn handle_publish(p: &Publish, event_tx: &broadcast::Sender<MqttEvent>) {
     let payload = match std::str::from_utf8(&p.payload) {
         Ok(s) => s.trim(),
-        Err(_) => return,
+        Err(e) => {
+            tracing::warn!("MQTT payload not UTF-8 on {}: {e}", p.topic);
+            return;
+        }
     };
     let topic = &p.topic;
 
     // gate0/speed/state 或 gate1/speed/state
-    if topic.contains("/gate") && topic.ends_with("/speed/state") {
-        let gate_id = if topic.contains("gate0") { 0 } else { 1 };
-        if let Ok(speed_ms) = payload.parse::<f64>() {
-            if speed_ms.is_finite() {
-                let _ = event_tx.send(MqttEvent::Speed {
-                    gate_id,
-                    speed_ms,
-                    dt_us: 0,
-                });
+    if topic.ends_with("/speed/state") {
+        let gate_id = if topic.ends_with("gate0/speed/state") {
+            0
+        } else if topic.ends_with("gate1/speed/state") {
+            1
+        } else {
+            return;
+        };
+        match payload.parse::<f64>() {
+            Ok(speed_ms) if speed_ms.is_finite() => {
+                let _ = event_tx.send(MqttEvent::Speed { gate_id, speed_ms, dt_us: 0 });
             }
+            _ => tracing::warn!("unparseable speed on gate{gate_id}: '{payload}'"),
         }
-    } else if topic.contains("/gate") && topic.ends_with("/dt/state") {
-        let gate_id = if topic.contains("gate0") { 0 } else { 1 };
-        if let Ok(dt_ms) = payload.parse::<f64>() {
-            if dt_ms.is_finite() && dt_ms >= 0.0 {
-                let dt_us = (dt_ms * 1000.0) as u64;
-                let _ = event_tx.send(MqttEvent::Speed {
-                    gate_id,
-                    speed_ms: 0.0,
-                    dt_us,
-                });
+    } else if topic.ends_with("/dt/state") {
+        let gate_id = if topic.ends_with("gate0/dt/state") {
+            0
+        } else if topic.ends_with("gate1/dt/state") {
+            1
+        } else {
+            return;
+        };
+        match payload.parse::<f64>() {
+            Ok(dt_ms) if dt_ms.is_finite() && dt_ms >= 0.0 => {
+                let dt_us = (dt_ms * 1000.0 + 0.5) as u64;
+                let _ = event_tx.send(MqttEvent::Speed { gate_id, speed_ms: 0.0, dt_us });
             }
+            _ => tracing::warn!("unparseable dt on gate{gate_id}: '{payload}'"),
         }
     } else if topic.ends_with("/temp/state") {
-        if let Ok(temp_c) = payload.parse::<f64>() {
-            if temp_c.is_finite() {
+        match payload.parse::<f64>() {
+            Ok(temp_c) if temp_c.is_finite() => {
                 let _ = event_tx.send(MqttEvent::Temperature { temp_c });
             }
+            _ => tracing::warn!("unparseable temperature: '{payload}'"),
         }
     } else if topic.ends_with("/rh/state") {
-        if let Ok(rh_pct) = payload.parse::<f64>() {
-            if rh_pct.is_finite() {
+        match payload.parse::<f64>() {
+            Ok(rh_pct) if rh_pct.is_finite() => {
                 let _ = event_tx.send(MqttEvent::Humidity { rh_pct });
             }
+            _ => tracing::warn!("unparseable humidity: '{payload}'"),
         }
     } else if topic.ends_with("/cal/state") {
         let parts: Vec<&str> = payload.split(',').collect();
-        if parts.len() == 3 {
-            if let (Ok(gate_id), Ok(l_eff_um), Ok(tau_offset_ns)) = (
-                parts[0].parse::<u8>(),
-                parts[1].parse::<i32>(),
-                parts[2].parse::<i32>(),
-            ) {
-                let _ = event_tx.send(MqttEvent::CalibrationState {
-                    gate_id,
-                    l_eff_um,
-                    tau_offset_ns,
-                });
+        if parts.len() != 3 {
+            tracing::warn!("malformed cal/state payload: '{payload}'");
+            return;
+        }
+        match (parts[0].parse::<u8>(), parts[1].parse::<i32>(), parts[2].parse::<i32>()) {
+            (Ok(gate_id), Ok(l_eff_um), Ok(tau_offset_ns)) => {
+                let _ = event_tx.send(MqttEvent::CalibrationState { gate_id, l_eff_um, tau_offset_ns });
             }
+            _ => tracing::warn!("unparseable cal/state fields: '{payload}'"),
         }
     }
 }

@@ -54,6 +54,9 @@ pub fn fit(points: &[(f64, f64)]) -> Result<FitResult, String> {
     let mut sum_x2 = 0.0_f64;
 
     for &(v_true_ms, dt_us) in points {
+        if v_true_ms <= 0.0 || !v_true_ms.is_finite() {
+            return Err(format!("v_true_ms 必须为正数: 收到 {v_true_ms}"));
+        }
         let x = 1.0 / v_true_ms;
         sum_x += x;
         sum_y += dt_us;
@@ -64,15 +67,12 @@ pub fn fit(points: &[(f64, f64)]) -> Result<FitResult, String> {
     let nf = n as f64;
 
     let denom = nf * sum_x2 - sum_x * sum_x;
-    let (l_eff_um, tau_offset_us) = if denom.abs() < 1e-30 {
-        (0.0, sum_y / nf)
-    } else {
-        let slope = (nf * sum_xy - sum_x * sum_y) / denom;
-        let intercept = (sum_y - slope * sum_x) / nf;
-        // slope 单位验证：x = 1/v_true (s/m), y = dt (μs)
-        // slope = L_eff (μm), intercept = τ_offset (μs)
-        (slope, intercept)
-    };
+    if denom.abs() < 1e-30 {
+        return Err("数据点共线或 x 值无变化，无法拟合".into());
+    }
+    let slope = (nf * sum_xy - sum_x * sum_y) / denom;
+    let intercept = (sum_y - slope * sum_x) / nf;
+    let (l_eff_um, tau_offset_us) = (slope, intercept);
 
     // τ_offset: μs → ns
     let tau_offset_ns = tau_offset_us * 1000.0;

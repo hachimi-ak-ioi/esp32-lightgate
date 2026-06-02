@@ -97,34 +97,28 @@ fn load_bak() -> SavedCalibration {
     }
 }
 
-/// 原子写入 calibration.json（.tmp → rename），确保掉电不截断
-pub fn save(cal: &SavedCalibration) {
+/// 原子写入 calibration.json（.tmp → rename），确保掉电不截断。
+/// 返回 Ok(()) 或错误信息。
+pub fn save(cal: &SavedCalibration) -> Result<(), String> {
     let path = Path::new(CALIBRATION_FILE);
     if let Some(parent) = path.parent() {
         if let Err(e) = fs::create_dir_all(parent) {
-            tracing::warn!("failed to create calibration data dir: {e}");
+            return Err(format!("failed to create data dir: {e}"));
         }
     }
-    match serde_json::to_string_pretty(cal) {
-        Ok(json) => {
-            // 先写入 .tmp，再 rename（POSIX 原子操作）
-            let tmp = path.with_extension("json.tmp");
-            if let Err(e) = fs::write(&tmp, &json) {
-                tracing::error!("failed to write calibration.json.tmp: {e}");
-                return;
-            }
-            if let Err(e) = fs::rename(&tmp, path) {
-                tracing::error!("failed to rename tmp to calibration.json: {e}");
-            } else {
-                tracing::info!("saved calibration.json");
-            }
-        }
-        Err(e) => tracing::error!("failed to serialize calibration: {e}"),
-    }
+    let json = serde_json::to_string_pretty(cal)
+        .map_err(|e| format!("failed to serialize calibration: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &json)
+        .map_err(|e| format!("failed to write tmp: {e}"))?;
+    fs::rename(&tmp, path)
+        .map_err(|e| format!("failed to rename tmp: {e}"))?;
+    tracing::info!("saved calibration.json");
+    Ok(())
 }
 
-/// 保存一次校准运行的原始数据
-pub fn save_run(gate_id: u8, points: &[CalibrationPoint], result: &FitResult) -> String {
+/// 原子保存一次校准运行的原始数据（.tmp → rename），返回文件名或错误。
+pub fn save_run(gate_id: u8, points: &[CalibrationPoint], result: &FitResult) -> Result<String, String> {
     let now = chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string();
     let filename = format!("{now}_gate{gate_id}.json");
     let path = Path::new(RUNS_DIR).join(&filename);
@@ -136,21 +130,17 @@ pub fn save_run(gate_id: u8, points: &[CalibrationPoint], result: &FitResult) ->
         result: result.clone(),
     };
 
-    if let Err(e) = fs::create_dir_all(RUNS_DIR) {
-        tracing::warn!("failed to create runs dir: {e}");
-    }
-    match serde_json::to_string_pretty(&run) {
-        Ok(json) => {
-            if let Err(e) = fs::write(&path, json) {
-                tracing::error!("failed to save run {filename}: {e}");
-            } else {
-                tracing::info!("saved run {filename}");
-            }
-        }
-        Err(e) => tracing::error!("failed to serialize run: {e}"),
-    }
-
-    filename
+    fs::create_dir_all(RUNS_DIR)
+        .map_err(|e| format!("failed to create runs dir: {e}"))?;
+    let json = serde_json::to_string_pretty(&run)
+        .map_err(|e| format!("failed to serialize run: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &json)
+        .map_err(|e| format!("failed to write tmp: {e}"))?;
+    fs::rename(&tmp, &path)
+        .map_err(|e| format!("failed to rename tmp: {e}"))?;
+    tracing::info!("saved run {filename}");
+    Ok(filename)
 }
 
 /// 加载一次历史校准运行
@@ -183,12 +173,28 @@ pub fn list_runs() -> Vec<String> {
     }
     let mut names: Vec<String> = match fs::read_dir(dir) {
         Ok(entries) => entries
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
-            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|e| match e {
+                Ok(entry) => {
+                    match entry.file_type() {
+                        Ok(ft) if ft.is_file() => entry.file_name().into_string().ok(),
+                        Ok(_) => None,
+                        Err(err) => {
+                            tracing::warn!("failed to stat run entry: {err}");
+                            None
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("failed to read run dir entry: {err}");
+                    None
+                }
+            })
             .filter(|n| n.ends_with(".json"))
             .collect(),
-        Err(_) => vec![],
+        Err(err) => {
+            tracing::warn!("failed to read runs dir: {err}");
+            vec![]
+        }
     };
     names.sort_by(|a, b| b.cmp(a));
     names
