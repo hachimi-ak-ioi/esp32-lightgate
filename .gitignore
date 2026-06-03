@@ -38,3 +38,6 @@ Thumbs.db
 
 # Claude Code session
 .claude/
+
+# Firmware runtime config (WiFi credentials, MQTT broker — user-specific)
+esp32-hardware/cfg.toml

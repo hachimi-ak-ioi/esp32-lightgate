@@ -57,8 +57,12 @@ function updateVerification(s) {
       else if (abs < 0.05) elPTotal.style.color = 'var(--color-warn)';
       else elPTotal.style.color = 'var(--color-error)';
     }
-    if (elPFormula && typeof katex !== 'undefined') {
-      katex.render('m_1 v_1 + m_2 v_2', elPFormula, { displayMode: false, throwOnError: false });
+    if (elPFormula) {
+      if (typeof katex !== 'undefined') {
+        katex.render('m_1 v_1 + m_2 v_2', elPFormula, { displayMode: false, throwOnError: false });
+      } else {
+        elPFormula.innerHTML = 'm<sub>1</sub>v<sub>1</sub> + m<sub>2</sub>v<sub>2</sub>';
+      }
     }
   } else {
     if (elPTotal) { elPTotal.textContent = '--'; elPTotal.style.color = ''; }
@@ -173,16 +177,16 @@ function renderStaticFormulas() {
   ];
   if (typeof katex === 'undefined') {
     const fb = {
-      'eqn-p-total': 'm1v1 + m2v2',
-      'eqn-ke-m1': '1/2 m1 v1^2',
-      'eqn-ke-m2': '1/2 m2 v2^2',
-      'eqn-ratio-label': '|v1|/|v2| vs m2/m1',
-      'bar-label-ke-m1': 'KE1',
-      'bar-label-ke-m2': 'KE2',
+      'eqn-p-total': 'm<sub>1</sub>v<sub>1</sub> + m<sub>2</sub>v<sub>2</sub>',
+      'eqn-ke-m1': '<sup>1</sup>&frasl;<sub>2</sub> m<sub>1</sub>v<sub>1</sub><sup>2</sup>',
+      'eqn-ke-m2': '<sup>1</sup>&frasl;<sub>2</sub> m<sub>2</sub>v<sub>2</sub><sup>2</sup>',
+      'eqn-ratio-label': '|v<sub>1</sub>|/|v<sub>2</sub>| vs m<sub>2</sub>/m<sub>1</sub>',
+      'bar-label-ke-m1': 'KE<sub>1</sub>',
+      'bar-label-ke-m2': 'KE<sub>2</sub>',
     };
     for (const { id } of formulas) {
       const el = document.getElementById(id);
-      if (el) el.textContent = fb[id] || '';
+      if (el) el.innerHTML = fb[id] || '';
     }
     return;
   }

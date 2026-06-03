@@ -30,7 +30,7 @@ function initChart() {
       }, {
         label: '',
         data: [],
-        borderColor: 'var(--fg-muted)',
+        borderColor: '#5a6377',
         borderWidth: 1,
         showLine: true,
         pointRadius: 0,
@@ -45,15 +45,18 @@ function initChart() {
         x: {
           title: { display: true, text: 'pass #' },
           type: 'linear',
-          ticks: { stepSize: 1 },
+          ticks: { stepSize: 1, color: '#9aa0a6' },
+          grid: { color: 'rgba(255,255,255,0.08)' },
         },
         y: {
           title: { display: true, text: '速度 (m/s)' },
           beginAtZero: true,
+          ticks: { color: '#9aa0a6' },
+          grid: { color: 'rgba(255,255,255,0.08)' },
         },
       },
       plugins: {
-        legend: { display: true, position: 'top' },
+        legend: { display: true, position: 'top', labels: { color: '#e8eaed' } },
         tooltip: {
           callbacks: {
             label: (ctx) => {

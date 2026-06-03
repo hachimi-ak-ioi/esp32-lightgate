@@ -216,11 +216,18 @@ async fn mqtt_loop(
     }
 }
 
-/// Send an event to the broadcast channel, logging and counting drops.
+/// Send an event to the broadcast channel.
+///
+/// tokio::sync::broadcast::Sender::send() only returns an error when there are
+/// zero active receivers (all WebSocket clients disconnected). When there *are*
+/// receivers but they are slow, old messages are overwritten in the ring buffer
+/// and the slow receivers get RecvError::Lagged — send() itself never "fails
+/// full". This means the "dropped" warning below fires only when no WebSocket
+/// client is subscribed, which is normal when the dashboard is not open.
 fn try_send(event_tx: &broadcast::Sender<MqttEvent>, event: MqttEvent) {
     if let Err(_dropped) = event_tx.send(event) {
         let total = DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
-        tracing::warn!("MQTT broadcast channel full, event dropped (total: {total})");
+        tracing::debug!("MQTT event dropped: no WebSocket receivers (total: {total})");
     }
 }
 

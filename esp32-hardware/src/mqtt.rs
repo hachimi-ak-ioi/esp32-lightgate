@@ -44,9 +44,18 @@ cfg_if::cfg_if! {
         const BROKER_HOST: &str = "192.168.137.1";
         const BROKER_PORT: u16 = 1883;
     } else {
-        const WIFI_SSID: &str = option_env!("LIGHTGATE_WIFI_SSID").unwrap_or("genshin");
-        const WIFI_PASS: &str = option_env!("LIGHTGATE_WIFI_PASS").unwrap_or("1145141919810");
-        const BROKER_HOST: &str = option_env!("LIGHTGATE_BROKER_HOST").unwrap_or("192.168.137.1");
+        const WIFI_SSID: &str = match option_env!("LIGHTGATE_WIFI_SSID") {
+            Some(v) => v,
+            None => "genshin",
+        };
+        const WIFI_PASS: &str = match option_env!("LIGHTGATE_WIFI_PASS") {
+            Some(v) => v,
+            None => "1145141919810",
+        };
+        const BROKER_HOST: &str = match option_env!("LIGHTGATE_BROKER_HOST") {
+            Some(v) => v,
+            None => "192.168.137.1",
+        };
         const BROKER_PORT: u16 = {
             // 编译时解析端口号, Rust 1.88 支持 const 算术和索引。
             match option_env!("LIGHTGATE_BROKER_PORT") {

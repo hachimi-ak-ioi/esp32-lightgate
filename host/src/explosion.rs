@@ -92,7 +92,7 @@ impl ExplosionExperiment {
             m2_kg: 0.150,
             v1: None,
             v2: None,
-            signs: [1, 1],
+            signs: [1, -1],
             pending: [(None, None), (None, None)],
             gate_pair_count: [0, 0],
             log: Vec::new(),
@@ -129,7 +129,7 @@ impl ExplosionExperiment {
         self.m2_kg = m2_g / 1000.0;
         self.v1 = None;
         self.v2 = None;
-        self.signs = [1, 1];
+        self.signs = [1, -1];
         self.pending = [(None, None), (None, None)];
         self.gate_pair_count = [0, 0];
         self.log.clear();
@@ -145,7 +145,7 @@ impl ExplosionExperiment {
         self.phase = Phase::Idle;
         self.v1 = None;
         self.v2 = None;
-        self.signs = [1, 1];
+        self.signs = [1, -1];
         self.pending = [(None, None), (None, None)];
         self.gate_pair_count = [0, 0];
         self.log.clear();
@@ -362,9 +362,9 @@ mod tests {
         let mut exp = ExplosionExperiment::new();
         exp.start(50.0, 50.0);
 
-        feed_pair(&mut exp, 0, 1.0); // m1 speed = 1.0, direction +
-        feed_pair(&mut exp, 1, 1.0); // m2 speed = 1.0, default direction +
-        exp.toggle_sign("v2");       // flip m2 to -1.0
+        // Default signs [1, -1]: v2 already opposite direction
+        feed_pair(&mut exp, 0, 1.0);
+        feed_pair(&mut exp, 1, 1.0);
 
         let st = exp.state();
         assert_eq!(st.phase, Phase::Complete);
@@ -385,12 +385,10 @@ mod tests {
         let mut exp = ExplosionExperiment::new();
         exp.start(100.0, 50.0); // m1=0.100, m2=0.050
 
-        // For zero total momentum: m1*v1 = -m2*v2
-        // v1/v2 = -m2/m1 = -0.5
-        // If v1 = 1.0, then v2 = -2.0
+        // Default signs [1, -1]: v2 already opposite direction
+        // v1 = 1.0, v2 = -2.0 (sign automatically applied)
         feed_pair(&mut exp, 0, 1.0);
         feed_pair(&mut exp, 1, 2.0);
-        exp.toggle_sign("v2");
 
         let st = exp.state();
         assert_eq!(st.phase, Phase::Complete);
@@ -412,10 +410,10 @@ mod tests {
 
         feed_pair(&mut exp, 0, 1.0);
         feed_pair(&mut exp, 1, 2.0);
-        exp.toggle_sign("v2");
 
         let st = exp.state();
 
+        // KE uses squared speed, sign doesn't affect it
         // ke_m1 = 0.5 * 0.1 * 1^2 = 0.05
         assert!((st.ke_m1.unwrap() - 0.05).abs() < 1e-14);
         // ke_m2 = 0.5 * 0.05 * 4 = 0.10
@@ -500,24 +498,22 @@ mod tests {
         feed_pair(&mut exp, 0, 1.0);
         feed_pair(&mut exp, 1, 1.0);
 
-        // Both default sign +1: p_total = 0.05*1 + 0.05*1 = 0.10
+        // Default signs [1, -1]: v2 反向 => p_total = 0.05*1 + 0.05*(-1) = 0
         let st = exp.state();
-        assert!((st.p_total.unwrap() - 0.10).abs() < 1e-14);
-        assert_eq!(st.signs, [1, 1]);
+        assert!(st.p_total.unwrap().abs() < 1e-14);
+        assert_eq!(st.signs, [1, -1]);
 
-        // Flip v1
+        // Flip v1 -> v1 also reversed: signs=[-1, -1], p_total = -0.10
         exp.toggle_sign("v1");
         let st = exp.state();
         assert_eq!(st.signs[0], -1);
-        // p_total = 0.05*(-1) + 0.05*1 = 0
-        assert!(st.p_total.unwrap().abs() < 1e-14);
+        assert!((st.p_total.unwrap() + 0.10).abs() < 1e-14);
 
-        // Flip v2 too
+        // Flip v2 -> signs=[-1, 1], p_total ~ 0
         exp.toggle_sign("v2");
         let st = exp.state();
-        assert_eq!(st.signs, [-1, -1]);
-        // p_total = 0.05*(-1) + 0.05*(-1) = -0.10
-        assert!((st.p_total.unwrap() + 0.10).abs() < 1e-14);
+        assert_eq!(st.signs, [-1, 1]);
+        assert!(st.p_total.unwrap().abs() < 1e-14);
     }
 
     #[test]

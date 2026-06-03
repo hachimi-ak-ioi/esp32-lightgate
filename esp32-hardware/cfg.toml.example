@@ -1,0 +1,11 @@
+[wifi]
+# WiFi 凭据 — 改为你自己的路由器信息
+ssid = "your_wifi_ssid"
+password = "your_wifi_password"
+
+[mqtt]
+# MQTT broker 地址和端口
+broker = "192.168.137.1"
+port = 1883
+# 设备标识后缀 (用于 MQTT topic, 建议保持简短)
+client_nonce = "a3f1"
