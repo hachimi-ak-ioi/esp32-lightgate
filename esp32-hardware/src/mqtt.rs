@@ -164,7 +164,12 @@ async fn wifi_connect_and_wait(ctrl: &mut WifiController<'_>, retry_count: &mut 
                     retry_count,
                     delay_s,
                 );
-                Timer::after(Duration::from_secs(delay_s)).await;
+                // 将长退避睡眠拆分为 1 秒段，每段都 bump 心跳，
+                // 防止 watchdog 因 MQTT actor 长时间无响应而复位。
+                for _ in 0..delay_s {
+                    crate::MQTT_ALIVE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    Timer::after(Duration::from_secs(1)).await;
+                }
                 wifi_connect(ctrl);
             }
         }
@@ -231,7 +236,10 @@ pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'st
 
         if let Err(()) = mqtt_actor(stack, &client_id).await {
             esp_println::println!("[mqtt] actor ended, reconnecting in 3s...");
-            Timer::after(Duration::from_secs(3)).await;
+            for _ in 0..3u64 {
+                MQTT_ALIVE.fetch_add(1, Ordering::Relaxed);
+                Timer::after(Duration::from_secs(1)).await;
+            }
         }
     }
 }

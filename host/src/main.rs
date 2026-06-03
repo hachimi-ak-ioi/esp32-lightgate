@@ -1,5 +1,7 @@
 mod calibration;
+mod damping;
 mod explosion;
+mod inelastic;
 mod momentum;
 mod mqtt;
 mod storage;

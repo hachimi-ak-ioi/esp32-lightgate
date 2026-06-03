@@ -15,7 +15,9 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::time::timeout;
 
 use crate::calibration::{self, CalibrationPoint, FitResult};
+use crate::damping::DampingExperiment;
 use crate::explosion::ExplosionExperiment;
+use crate::inelastic::InelasticExperiment;
 use crate::momentum::MomentumExperiment;
 use crate::mqtt::{MqttCommand, MqttEvent};
 use crate::storage::{self, SavedCalibration};
@@ -65,6 +67,10 @@ pub struct AppState {
     pub momentum: Mutex<MomentumExperiment>,
     /// 爆炸分离实验状态
     pub explosion: Mutex<ExplosionExperiment>,
+    /// 完全非弹性碰撞实验状态
+    pub inelastic: Mutex<InelasticExperiment>,
+    /// 阻尼衰减实验状态
+    pub damping: Mutex<DampingExperiment>,
 }
 
 // ── HTTP 请求体类型 ─────────────────────────────────────────────────────
@@ -124,6 +130,28 @@ pub struct ExplosionSetSpeedReq {
     pub speed_ms: f64,
 }
 
+#[derive(Deserialize)]
+pub struct InelasticStartReq {
+    pub m1_g: f64,
+    pub m2_g: f64,
+}
+
+#[derive(Deserialize)]
+pub struct InelasticSignReq {
+    pub which: String,
+}
+
+#[derive(Deserialize)]
+pub struct InelasticSetSpeedReq {
+    pub which: String,
+    pub speed_ms: f64,
+}
+
+#[derive(Deserialize)]
+pub struct DampingStartReq {
+    pub m1_g: f64,
+}
+
 // ── Router ──────────────────────────────────────────────────────────────
 
 pub fn router(event_tx: broadcast::Sender<MqttEvent>, cmd_tx: mpsc::Sender<MqttCommand>) -> Router {
@@ -134,6 +162,8 @@ pub fn router(event_tx: broadcast::Sender<MqttEvent>, cmd_tx: mpsc::Sender<MqttC
         has_pending: AtomicBool::new(false),
         momentum: Mutex::new(MomentumExperiment::new()),
         explosion: Mutex::new(ExplosionExperiment::new()),
+        inelastic: Mutex::new(InelasticExperiment::new()),
+        damping: Mutex::new(DampingExperiment::new()),
     });
 
     Router::new()
@@ -141,6 +171,8 @@ pub fn router(event_tx: broadcast::Sender<MqttEvent>, cmd_tx: mpsc::Sender<MqttC
         .route("/calibrate", get(calibrate_handler))
         .route("/momentum", get(momentum_handler))
         .route("/explosion", get(explosion_handler))
+        .route("/inelastic", get(inelastic_handler))
+        .route("/damping", get(damping_handler))
         .route("/ws", get(ws_handler))
         // API — 校准
         .route("/api/cal/ready_sample", post(api_ready_sample))
@@ -162,6 +194,16 @@ pub fn router(event_tx: broadcast::Sender<MqttEvent>, cmd_tx: mpsc::Sender<MqttC
         .route("/api/explosion/reset", post(api_explosion_reset))
         .route("/api/explosion/sign", post(api_explosion_sign))
         .route("/api/explosion/set_speed", post(api_explosion_set_speed))
+        // API — 完全非弹性碰撞实验
+        .route("/api/inelastic/start", post(api_inelastic_start))
+        .route("/api/inelastic/reset", post(api_inelastic_reset))
+        .route("/api/inelastic/sign", post(api_inelastic_sign))
+        .route("/api/inelastic/set_speed", post(api_inelastic_set_speed))
+        // API — 阻尼衰减实验
+        .route("/api/damping/start", post(api_damping_start))
+        .route("/api/damping/stop", post(api_damping_stop))
+        .route("/api/damping/reset", post(api_damping_reset))
+        .route("/api/damping/flip_sign", post(api_damping_flip_sign))
         // REST API
         .route("/api/runs", get(api_get_runs).post(api_create_run))
         .route("/api/runs/{id}", get(api_get_run))
@@ -184,6 +226,12 @@ async fn momentum_handler() -> impl IntoResponse {
 }
 async fn explosion_handler() -> impl IntoResponse {
     serve_static("explosion.html").await
+}
+async fn inelastic_handler() -> impl IntoResponse {
+    serve_static("inelastic.html").await
+}
+async fn damping_handler() -> impl IntoResponse {
+    serve_static("damping.html").await
 }
 
 async fn serve_static(filename: &str) -> impl IntoResponse {
@@ -684,6 +732,145 @@ async fn api_explosion_set_speed(
     )
 }
 
+// ── 完全非弹性碰撞实验 API ──────────────────────────────────────────────
+
+async fn api_inelastic_start(
+    state: State<Arc<AppState>>,
+    Json(req): Json<InelasticStartReq>,
+) -> impl IntoResponse {
+    if req.m1_g <= 0.0 || req.m2_g <= 0.0 || !req.m1_g.is_finite() || !req.m2_g.is_finite() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": "质量必须为正数"})),
+        );
+    }
+    let istate = state.inelastic.lock().await.start(req.m1_g, req.m2_g);
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({"ok": true, "state": istate.to_json_value()})),
+    )
+}
+
+async fn api_inelastic_reset(state: State<Arc<AppState>>) -> impl IntoResponse {
+    let istate = state.inelastic.lock().await.reset();
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({"ok": true, "state": istate.to_json_value()})),
+    )
+}
+
+async fn api_inelastic_sign(
+    state: State<Arc<AppState>>,
+    Json(req): Json<InelasticSignReq>,
+) -> impl IntoResponse {
+    if req.which.len() > 16 {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": "which 参数过长"})),
+        );
+    }
+    let istate = state.inelastic.lock().await.toggle_sign(&req.which);
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({"ok": true, "state": istate.to_json_value()})),
+    )
+}
+
+async fn api_inelastic_set_speed(
+    state: State<Arc<AppState>>,
+    Json(req): Json<InelasticSetSpeedReq>,
+) -> impl IntoResponse {
+    if !req.speed_ms.is_finite() || req.speed_ms <= 0.0 {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": "速度必须为正数"})),
+        );
+    }
+    if req.which.len() > 16 {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": "which 参数过长"})),
+        );
+    }
+    let istate = state.inelastic.lock().await.set_speed(&req.which, req.speed_ms);
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({"ok": true, "state": istate.to_json_value()})),
+    )
+}
+
+// ── 阻尼衰减实验 API ──────────────────────────────────────────────────────
+
+async fn api_damping_start(
+    state: State<Arc<AppState>>,
+    Json(req): Json<DampingStartReq>,
+) -> impl IntoResponse {
+    if req.m1_g <= 0.0 || !req.m1_g.is_finite() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": "质量必须为正数"})),
+        );
+    }
+    let mut exp = state.damping.lock().await;
+    match exp.start(req.m1_g) {
+        Ok(dstate) => {
+            let json = dstate.to_json_value();
+            (
+                axum::http::StatusCode::OK,
+                Json(serde_json::json!({"ok": true, "state": json})),
+            )
+        }
+        Err(e) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": e})),
+        ),
+    }
+}
+
+async fn api_damping_stop(state: State<Arc<AppState>>) -> impl IntoResponse {
+    let mut exp = state.damping.lock().await;
+    match exp.stop() {
+        Ok(dstate) => {
+            let json = dstate.to_json_value();
+            (
+                axum::http::StatusCode::OK,
+                Json(serde_json::json!({"ok": true, "state": json})),
+            )
+        }
+        Err(e) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": e})),
+        ),
+    }
+}
+
+async fn api_damping_reset(state: State<Arc<AppState>>) -> impl IntoResponse {
+    let mut guard = state.damping.lock().await;
+    let dstate = guard.reset();
+    let json = dstate.to_json_value();
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({"ok": true, "state": json})),
+    )
+}
+
+async fn api_damping_flip_sign(state: State<Arc<AppState>>) -> impl IntoResponse {
+    let mut exp = state.damping.lock().await;
+    match exp.flip_sign() {
+        Ok(dstate) => {
+            let json = dstate.to_json_value();
+            (
+                axum::http::StatusCode::OK,
+                Json(serde_json::json!({"ok": true, "state": json})),
+            )
+        }
+        Err(e) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": e})),
+        ),
+    }
+}
+
 // ── REST API ────────────────────────────────────────────────────────────────
 
 async fn api_get_runs() -> impl IntoResponse {
@@ -852,6 +1039,24 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                                     }
                                     let explosion_json = estate.to_json_value().to_string();
                                     let _ = ws_tx.send(Message::Text(explosion_json.into())).await;
+
+                                    // ── 完全非弹性碰撞实验：feed speed ──
+                                    let (paired, istate) = state.inelastic.lock().await.feed_speed(*gate_id, *speed_ms);
+                                    if paired {
+                                        tracing::info!("inelastic pairing: gate={}", gate_id);
+                                    }
+                                    let inelastic_json = istate.to_json_value().to_string();
+                                    let _ = ws_tx.send(Message::Text(inelastic_json.into())).await;
+
+                                    // ── 阻尼衰减实验：feed speed ──
+                                    let mut guard = state.damping.lock().await;
+                                    let (paired, dstate) = guard.feed_speed(*gate_id, *speed_ms);
+                                    if paired {
+                                        tracing::info!("damping pairing: gate={}", gate_id);
+                                    }
+                                    let damping_json = dstate.to_json_value().to_string();
+                                    let _ = ws_tx.send(Message::Text(damping_json.into())).await;
+                                    drop(guard);
                                 }
                             }
                             MqttEvent::CalibrationState { gate_id, l_eff_um, tau_offset_ns } => {
@@ -1186,6 +1391,8 @@ mod tests {
             has_pending: AtomicBool::new(false),
             momentum: Mutex::new(crate::momentum::MomentumExperiment::new()),
             explosion: Mutex::new(crate::explosion::ExplosionExperiment::new()),
+            inelastic: Mutex::new(crate::inelastic::InelasticExperiment::new()),
+            damping: Mutex::new(crate::damping::DampingExperiment::new()),
         });
 
         let app = Router::new()

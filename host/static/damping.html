@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>阻尼衰减 — LightGate</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<main class="container">
+  <header>
+    <h1>阻尼衰减</h1>
+    <div class="status-bar">
+      <span id="mqtt-status" class="status-dot status-unknown">连接中</span>
+      <span id="phase-indicator" class="phase-badge phase-idle">未开始</span>
+      <a href="/" class="btn btn-sm">返回</a>
+    </div>
+  </header>
+
+  <div class="card">
+    <h2>配置</h2>
+    <div class="form-group">
+      <label for="m1-input">滑块质量 m₁ (g)</label>
+      <input type="number" id="m1-input" value="200" min="1" max="2000" step="1">
+    </div>
+    <div class="btn-group">
+      <button class="btn btn-ok" id="btn-start" onclick="startExperiment()">开始</button>
+      <button class="btn btn-warn" id="btn-stop" onclick="stopExperiment()" disabled>停止</button>
+      <button class="btn" id="btn-reset" onclick="resetExperiment()" disabled>重置</button>
+      <button class="btn btn-sm" id="btn-flip" onclick="flipSign()" disabled title="翻转所有已记录的方向">⇄ 翻转方向</button>
+    </div>
+    <div id="feedback" class="feedback"></div>
+  </div>
+
+  <div class="card" id="chart-card" style="display:none">
+    <h2>速度记录 <span class="gate-subtitle" id="data-summary">0 次通过</span></h2>
+    <div class="chart-wrap">
+      <canvas id="speed-chart"></canvas>
+    </div>
+  </div>
+
+  <div class="card" id="bounce-card" style="display:none">
+    <h2>反弹分析</h2>
+    <div class="result-grid">
+      <div class="result-item">
+        <span class="result-label">e<sub>左</sub></span>
+        <span class="result-value" id="e-left">--</span>
+        <span class="result-unit">Gate 0</span>
+      </div>
+      <div class="result-item">
+        <span class="result-label">e<sub>右</sub></span>
+        <span class="result-value" id="e-right">--</span>
+        <span class="result-unit">Gate 1</span>
+      </div>
+      <div class="result-item">
+        <span class="result-label">e<sub>综合</sub></span>
+        <span class="result-value" id="e-overall">--</span>
+      </div>
+    </div>
+    <table id="bounce-table">
+      <thead><tr><th>#</th><th>反弹位置</th><th>v<sub>前</sub></th><th>v<sub>后</sub></th><th>e</th></tr></thead>
+      <tbody id="bounce-body"></tbody>
+    </table>
+  </div>
+
+  <div class="card" id="pass-card" style="display:none">
+    <h2>通过记录</h2>
+    <table id="pass-table">
+      <thead><tr><th>#</th><th>门</th><th>速度 (m/s)</th><th>方向</th></tr></thead>
+      <tbody id="pass-body"></tbody>
+    </table>
+  </div>
+
+  <div class="card">
+    <h2>日志</h2>
+    <div id="log-container" class="log-box"><div class="log-empty">--</div></div>
+  </div>
+</main>
+<script src="/static/damping.js"></script>
+</body>
+</html>

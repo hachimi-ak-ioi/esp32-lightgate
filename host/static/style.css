@@ -93,7 +93,11 @@ header h1 { font-size: 1.3rem; font-weight: 600; color: var(--fg-primary); }
 
 /* ── Control links ── */
 .control-row {
-  display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px;
+  display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;
+}
+.control-row .row-label {
+  font-size: 0.75rem; color: var(--fg-muted); padding: 6px 0;
+  min-width: 32px; user-select: none;
 }
 .control-row a, .control-row button {
   font-size: 0.82rem; color: var(--fg-secondary); padding: 6px 12px;
