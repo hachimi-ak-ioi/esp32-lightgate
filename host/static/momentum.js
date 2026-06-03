@@ -259,8 +259,9 @@ function updateEnergy(s) {
   }
 
   const maxKe = Math.max((s.ke_before || 0), (s.ke_after || 0), 0.001);
-  if (barKeBefore) barKeBefore.style.width = `${((s.ke_before || 0) / maxKe * 100).toFixed(1)}%`;
-  if (barKeAfter) barKeAfter.style.width = `${((s.ke_after || 0) / maxKe * 100).toFixed(1)}%`;
+  const keColor = 'var(--color-ke)';
+  if (barKeBefore) { barKeBefore.style.width = `${((s.ke_before || 0) / maxKe * 100).toFixed(1)}%`; barKeBefore.style.background = keColor; }
+  if (barKeAfter) { barKeAfter.style.width = `${((s.ke_after || 0) / maxKe * 100).toFixed(1)}%`; barKeAfter.style.background = keColor; }
 
   const barKeBeforeVal = document.getElementById('bar-ke-before-val');
   const barKeAfterVal = document.getElementById('bar-ke-after-val');
@@ -345,6 +346,10 @@ function renderStaticFormulas() {
     { id: 'eqn-ke-before',    tex: '\\frac{1}{2} m_1 v_1^2 + \\frac{1}{2} m_2 v_2^2' },
     { id: 'eqn-ke-after',     tex: "\\frac{1}{2} m_1 {v_1'}^2 + \\frac{1}{2} m_2 {v_2'}^2" },
     { id: 'eqn-elasticity-label', tex: '\\eta = KE_{\\text{后}} / KE_{\\text{前}} =' },
+    { id: 'bar-label-before',     tex: 'p_{\\text{前}}' },
+    { id: 'bar-label-after',      tex: 'p_{\\text{后}}' },
+    { id: 'bar-label-ke-before',  tex: 'KE_{\\text{前}}' },
+    { id: 'bar-label-ke-after',   tex: 'KE_{\\text{后}}' },
   ];
   if (typeof katex === 'undefined') {
     const fb = {
@@ -353,6 +358,10 @@ function renderStaticFormulas() {
       'eqn-ke-before': '1/2 m1v1^2 + 1/2 m2v2^2',
       'eqn-ke-after': "1/2 m1v1'^2 + 1/2 m2v2'^2",
       'eqn-elasticity-label': 'n = KEafter / KEbefore =',
+      'bar-label-before': 'p前',
+      'bar-label-after': 'p后',
+      'bar-label-ke-before': 'KE前',
+      'bar-label-ke-after': 'KE后',
     };
     for (const { id } of formulas) {
       const el = document.getElementById(id);
