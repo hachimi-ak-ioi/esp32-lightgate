@@ -41,7 +41,9 @@ pub(crate) mod mock {
 
     impl MockInput {
         pub fn new() -> Self {
-            Self { level: AtomicBool::new(false) }
+            Self {
+                level: AtomicBool::new(false),
+            }
         }
 
         /// Simulate waiting for a falling edge: set level LOW.
@@ -206,19 +208,16 @@ impl LightGate {
     }
 
     /// 运行完整光电门采样循环。
-    pub async fn run(
-        mut self,
-        gate_id: usize,
-        led_mailbox: &LedMailbox,
-        speed_queue: &SpeedQueue,
-    ) {
+    pub async fn run(mut self, gate_id: usize, led_mailbox: &LedMailbox, speed_queue: &SpeedQueue) {
         gate_log!("[gate-{}] started.", gate_id);
 
         loop {
             GATE_ALIVE.fetch_add(1, Ordering::Relaxed);
 
             // ── 物体进入 ──
-            let Some(t_enter) = self.wait_enter().await else { continue; };
+            let Some(t_enter) = self.wait_enter().await else {
+                continue;
+            };
             // LED 状态用 try_send，避免信箱满时阻塞 gate 检测导致退出边沿丢失
             if led_mailbox
                 .try_send(LedCommand::GateState(gate_id, GateState::Blocked))
@@ -228,12 +227,17 @@ impl LightGate {
             }
 
             // ── 物体离开 ──
-            let Some(t_exit) = self.wait_exit().await else { continue; };
+            let Some(t_exit) = self.wait_exit().await else {
+                continue;
+            };
             if led_mailbox
                 .try_send(LedCommand::GateState(gate_id, GateState::JustCompleted))
                 .is_err()
             {
-                gate_log!("[gate-{}] LED mailbox full, dropping JustCompleted", gate_id);
+                gate_log!(
+                    "[gate-{}] LED mailbox full, dropping JustCompleted",
+                    gate_id
+                );
             }
 
             // 推送测速事件（队列满则丢弃，防背压阻塞门检测）
@@ -375,11 +379,11 @@ mod tests {
     /// States the edge detection pipeline goes through.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum EdgeState {
-        Armed,       // waiting for the initial edge
-        Debouncing,  // settling delay after edge
-        Confirmed,   // sampling loop active
-        Fired,       // all samples stable, edge accepted
-        Clear,       // glitch or timeout, edge rejected
+        Armed,      // waiting for the initial edge
+        Debouncing, // settling delay after edge
+        Confirmed,  // sampling loop active
+        Fired,      // all samples stable, edge accepted
+        Clear,      // glitch or timeout, edge rejected
     }
 
     /// Events that advance the state machine.
@@ -707,7 +711,9 @@ mod tests {
             let enter = gate.wait_enter().await.unwrap();
             let exit = gate.wait_exit().await.unwrap();
 
-            let dt = exit.checked_duration_since(enter).unwrap_or(Duration::from_secs(0));
+            let dt = exit
+                .checked_duration_since(enter)
+                .unwrap_or(Duration::from_secs(0));
             assert!(
                 dt.as_micros() > 0,
                 "exit timestamp must be after enter timestamp"
@@ -738,7 +744,10 @@ mod tests {
         mock.set_level(true);
         assert!(mock.is_high(), "set_level(true) should make is_high() true");
         mock.set_level(false);
-        assert!(!mock.is_high(), "set_level(false) should make is_high() false");
+        assert!(
+            !mock.is_high(),
+            "set_level(false) should make is_high() false"
+        );
     }
 
     #[test]

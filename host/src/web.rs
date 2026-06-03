@@ -19,7 +19,7 @@ use crate::damping::DampingExperiment;
 use crate::explosion::ExplosionExperiment;
 use crate::inelastic::InelasticExperiment;
 use crate::momentum::MomentumExperiment;
-use crate::mqtt::{MqttCommand, MqttEvent};
+use crate::mqtt::{DROPPED_EVENTS, MqttCommand, MqttEvent};
 use crate::storage::{self, SavedCalibration};
 
 // ── 校准会话（全局共享） ────────────────────────────────────────────────
@@ -946,6 +946,7 @@ async fn api_get_status(
         "ok": true,
         "runs_count": runs.len(),
         "points_count": points_count,
+        "dropped_events": DROPPED_EVENTS.load(Ordering::Relaxed),
     })))
 }
 

@@ -32,7 +32,10 @@ pub struct CalibrationParams {
 impl CalibrationParams {
     /// Create a new calibration parameter set.
     pub const fn new(l_eff_um: i32, tau_offset_ns: i32) -> Self {
-        Self { l_eff_um, tau_offset_ns }
+        Self {
+            l_eff_um,
+            tau_offset_ns,
+        }
     }
 
     /// Validate parameters.
@@ -42,9 +45,7 @@ impl CalibrationParams {
     /// - `tau_offset_ns` must be within [-1000, 1000] us
     ///   ([-1_000_000, 1_000_000] ns)
     pub fn is_valid(&self) -> bool {
-        self.l_eff_um > 0
-            && self.tau_offset_ns >= -1_000_000
-            && self.tau_offset_ns <= 1_000_000
+        self.l_eff_um > 0 && self.tau_offset_ns >= -1_000_000 && self.tau_offset_ns <= 1_000_000
     }
 }
 
@@ -66,6 +67,22 @@ pub async fn get(gate_id: usize) -> (i32, i32) {
 
 /// 设置指定门的校准参数
 pub async fn set(gate_id: usize, l_eff_um: i32, tau_offset_ns: i32) {
+    // 参数输入验证（MQTT 命令入口，必须拒绝无效参数）
+    let params = CalibrationParams::new(l_eff_um, tau_offset_ns);
+    if !params.is_valid()
+        || l_eff_um >= 1_000_000
+        || tau_offset_ns < -10000
+        || tau_offset_ns > 10000
+    {
+        esp_println::println!(
+            "[cal] invalid params for gate{}: L_eff={}μm, τ_offset={}ns — ignoring",
+            gate_id,
+            l_eff_um,
+            tau_offset_ns,
+        );
+        return;
+    }
+
     let m = match gate_id {
         0 => &CAL_GATE0,
         1 => &CAL_GATE1,
@@ -96,7 +113,9 @@ pub async fn apply(gate_id: usize, dt_us: u64) -> u64 {
     let (l_eff_um, tau_offset_ns) = get(gate_id).await;
 
     // dt_real_ns = dt_us * 1000 - tau_offset_ns
-    let dt_real_ns: i64 = (dt_us as i64).saturating_mul(1000).saturating_sub(tau_offset_ns as i64);
+    let dt_real_ns: i64 = (dt_us as i64)
+        .saturating_mul(1000)
+        .saturating_sub(tau_offset_ns as i64);
 
     if dt_real_ns <= 0 {
         return 0; // 异常短时间，返回 0（上层会过滤）
@@ -133,10 +152,7 @@ pub async fn init_from_flash() {
                     tau_offset_ns,
                 );
             } else {
-                esp_println::println!(
-                    "[cal] no flash data for gate{} (using defaults)",
-                    gate_id,
-                );
+                esp_println::println!("[cal] no flash data for gate{} (using defaults)", gate_id,);
             }
         }
     }
@@ -423,10 +439,7 @@ mod tests {
 
     #[test]
     fn mqtt_json_parse_extra_fields_ignored() {
-        let p = parse_cal_json(
-            r#"{"l_eff_um":8000,"tau_offset_ns":-200,"gate_id":0}"#,
-        )
-        .unwrap();
+        let p = parse_cal_json(r#"{"l_eff_um":8000,"tau_offset_ns":-200,"gate_id":0}"#).unwrap();
         assert_eq!(p.l_eff_um, 8000);
         assert_eq!(p.tau_offset_ns, -200);
     }
@@ -474,5 +487,116 @@ mod tests {
         assert_eq!(g0.l_eff_um, 15000);
         assert_eq!(g1.l_eff_um, 10000);
         assert_ne!(g0, g1);
+    }
+
+    // ─── set() 函数输入验证 ────────────────────────────────
+
+    #[test]
+    fn set_accepts_valid_params_and_stores_them() {
+        futures_executor::block_on(async {
+            set(0, 5000, 100).await;
+            let (l, t) = get(0).await;
+            assert_eq!(l, 5000);
+            assert_eq!(t, 100);
+        });
+    }
+
+    #[test]
+    fn set_rejects_invalid_l_eff_zero() {
+        futures_executor::block_on(async {
+            set(0, 10000, 0).await; // reset to known state
+            set(0, 0, 0).await; // invalid: l_eff == 0
+            let (l, t) = get(0).await;
+            assert_eq!(l, 10000); // unchanged
+            assert_eq!(t, 0);
+        });
+    }
+
+    #[test]
+    fn set_rejects_invalid_l_eff_negative() {
+        futures_executor::block_on(async {
+            set(1, 10000, 0).await; // reset to known state
+            set(1, -1, 0).await; // invalid: l_eff < 0
+            let (l, t) = get(1).await;
+            assert_eq!(l, 10000);
+            assert_eq!(t, 0);
+        });
+    }
+
+    #[test]
+    fn set_rejects_l_eff_too_large() {
+        futures_executor::block_on(async {
+            set(1, 10000, 0).await;
+            set(1, 1_000_000, 0).await; // invalid: >= 1_000_000
+            let (l, _) = get(1).await;
+            assert_eq!(l, 10000);
+        });
+    }
+
+    #[test]
+    fn set_rejects_tau_below_minus_10000() {
+        futures_executor::block_on(async {
+            set(0, 10000, 0).await;
+            set(0, 10000, -10001).await; // invalid: < -10000
+            let (_, t) = get(0).await;
+            assert_eq!(t, 0);
+        });
+    }
+
+    #[test]
+    fn set_rejects_tau_above_10000() {
+        futures_executor::block_on(async {
+            set(0, 10000, 0).await;
+            set(0, 10000, 10001).await; // invalid: > 10000
+            let (_, t) = get(0).await;
+            assert_eq!(t, 0);
+        });
+    }
+
+    #[test]
+    fn set_accepts_boundary_l_eff_min() {
+        futures_executor::block_on(async {
+            set(0, 1, 0).await; // l_eff == 1 is valid (> 0)
+            let (l, _) = get(0).await;
+            assert_eq!(l, 1);
+        });
+    }
+
+    #[test]
+    fn set_accepts_boundary_l_eff_max_minus_one() {
+        futures_executor::block_on(async {
+            set(1, 999_999, 0).await; // l_eff == 999_999 is valid (< 1_000_000)
+            let (l, _) = get(1).await;
+            assert_eq!(l, 999_999);
+        });
+    }
+
+    #[test]
+    fn set_accepts_boundary_tau_min() {
+        futures_executor::block_on(async {
+            set(0, 10000, -10000).await; // tau == -10000 valid (inclusive)
+            let (_, t) = get(0).await;
+            assert_eq!(t, -10000);
+        });
+    }
+
+    #[test]
+    fn set_accepts_boundary_tau_max() {
+        futures_executor::block_on(async {
+            set(0, 10000, 10000).await; // tau == 10000 valid (inclusive)
+            let (_, t) = get(0).await;
+            assert_eq!(t, 10000);
+        });
+    }
+
+    #[test]
+    fn set_rejects_invalid_gate_id() {
+        futures_executor::block_on(async {
+            set(0, 9999, -50).await; // set a non-default value first
+            set(99, 0, 0).await; // invalid gate_id should not affect gate0
+            let (l, t) = get(0).await;
+            assert_eq!(l, 9999);
+            assert_eq!(t, -50);
+        });
     }
 }

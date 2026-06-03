@@ -1,8 +1,8 @@
 //! WS2812 RGB LED 驱动（RMT 异步模式）
 
+use esp_hal::Async;
 use esp_hal::gpio::Level;
 use esp_hal::rmt::{Channel as RmtChannel, PulseCode, Tx};
-use esp_hal::Async;
 
 const BITS: usize = 24;
 const PULSE_COUNT: usize = BITS + 1;
@@ -11,7 +11,7 @@ const PULSE_COUNT: usize = BITS + 1;
 const T0H: u16 = 28;
 const T0L: u16 = 64;
 const T1H: u16 = 56;
-const T1L: u16 = 36;  // 450ns，WS2812 规格 300-600ns，原来的 48(600ns) 紧贴上限
+const T1L: u16 = 36; // 450ns，WS2812 规格 300-600ns，原来的 48(600ns) 紧贴上限
 
 // ── 颜色 ───────────────────────────────────────────────────────────────
 
@@ -33,10 +33,10 @@ impl Rgb {
 pub mod colors {
     use super::Rgb;
 
-    pub const OFF:   Rgb = Rgb::new(0,   0,   0);
-    pub const RED:   Rgb = Rgb::new(64,  0,   0);
-    pub const GREEN: Rgb = Rgb::new(0,   64,  0);
-    pub const BLUE:  Rgb = Rgb::new(0,   0,   64);
+    pub const OFF: Rgb = Rgb::new(0, 0, 0);
+    pub const RED: Rgb = Rgb::new(64, 0, 0);
+    pub const GREEN: Rgb = Rgb::new(0, 64, 0);
+    pub const BLUE: Rgb = Rgb::new(0, 0, 64);
 }
 
 // ── LRU 缓存 ────────────────────────────────────────────────────────────
@@ -65,9 +65,18 @@ impl PulsesCache {
     const fn new() -> Self {
         Self {
             entries: [
-                CacheEntry { color: Rgb::new(0, 0, 0), pulses: [PulseCode::new(Level::High, 1, Level::Low, 1); PULSE_COUNT] },
-                CacheEntry { color: Rgb::new(0, 0, 0), pulses: [PulseCode::new(Level::High, 1, Level::Low, 1); PULSE_COUNT] },
-                CacheEntry { color: Rgb::new(0, 0, 0), pulses: [PulseCode::new(Level::High, 1, Level::Low, 1); PULSE_COUNT] },
+                CacheEntry {
+                    color: Rgb::new(0, 0, 0),
+                    pulses: [PulseCode::new(Level::High, 1, Level::Low, 1); PULSE_COUNT],
+                },
+                CacheEntry {
+                    color: Rgb::new(0, 0, 0),
+                    pulses: [PulseCode::new(Level::High, 1, Level::Low, 1); PULSE_COUNT],
+                },
+                CacheEntry {
+                    color: Rgb::new(0, 0, 0),
+                    pulses: [PulseCode::new(Level::High, 1, Level::Low, 1); PULSE_COUNT],
+                },
             ],
             count: 0,
             tick: 0,
@@ -436,7 +445,10 @@ mod tests {
         assert!(cache.lookup(a).is_some(), "A should survive (refreshed)");
         assert!(cache.lookup(c).is_some(), "C should survive");
         assert!(cache.lookup(d).is_some(), "D should be in cache");
-        assert!(cache.lookup(b).is_none(), "B should be evicted (oldest not refreshed)");
+        assert!(
+            cache.lookup(b).is_none(),
+            "B should be evicted (oldest not refreshed)"
+        );
     }
 
     /// Insert more than CACHE_SIZE distinct colors; only the freshest CACHE_SIZE survive.
@@ -461,15 +473,30 @@ mod tests {
         }
 
         // Last 3 inserted survive
-        assert!(cache.lookup(colors[6]).is_some(), "color 6 (last) should survive");
+        assert!(
+            cache.lookup(colors[6]).is_some(),
+            "color 6 (last) should survive"
+        );
         assert!(cache.lookup(colors[5]).is_some(), "color 5 should survive");
         assert!(cache.lookup(colors[4]).is_some(), "color 4 should survive");
 
         // Everything older is evicted
-        assert!(cache.lookup(colors[3]).is_none(), "color 3 should be evicted");
-        assert!(cache.lookup(colors[2]).is_none(), "color 2 should be evicted");
-        assert!(cache.lookup(colors[1]).is_none(), "color 1 should be evicted");
-        assert!(cache.lookup(colors[0]).is_none(), "color 0 should be evicted");
+        assert!(
+            cache.lookup(colors[3]).is_none(),
+            "color 3 should be evicted"
+        );
+        assert!(
+            cache.lookup(colors[2]).is_none(),
+            "color 2 should be evicted"
+        );
+        assert!(
+            cache.lookup(colors[1]).is_none(),
+            "color 1 should be evicted"
+        );
+        assert!(
+            cache.lookup(colors[0]).is_none(),
+            "color 0 should be evicted"
+        );
     }
 
     /// Same color inserted, evicted, then re-inserted is findable again.
@@ -490,7 +517,10 @@ mod tests {
         assert!(cache.lookup(a).is_none(), "A should be evicted");
 
         cache.insert(a, &pulses); // re-insert
-        assert!(cache.lookup(a).is_some(), "A should be findable after re-insert");
+        assert!(
+            cache.lookup(a).is_some(),
+            "A should be findable after re-insert"
+        );
     }
 
     /// tick counter wraps around without panicking
@@ -503,9 +533,18 @@ mod tests {
         cache.tick = u64::MAX - 1;
         cache.count = CACHE_SIZE;
         cache.entries = [
-            CacheEntry { color: Rgb::new(1, 0, 0), pulses },
-            CacheEntry { color: Rgb::new(0, 1, 0), pulses },
-            CacheEntry { color: Rgb::new(0, 0, 1), pulses },
+            CacheEntry {
+                color: Rgb::new(1, 0, 0),
+                pulses,
+            },
+            CacheEntry {
+                color: Rgb::new(0, 1, 0),
+                pulses,
+            },
+            CacheEntry {
+                color: Rgb::new(0, 0, 1),
+                pulses,
+            },
         ];
         cache.freshness = [u64::MAX - 1, u64::MAX, 0];
 

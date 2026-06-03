@@ -11,8 +11,8 @@ use lightgate::calibration;
 use lightgate::dht22::Dht22;
 use lightgate::gate::{GateMode, GateState, LedCommand, LedMailbox, LightGate, SpeedQueue};
 use lightgate::mqtt::{
-    MQTT_MAILBOX, MqttPublish, fmt_dt, fmt_speed, fmt_x10, format_speed_dt, init_stack,
-    mqtt_task, net_task, topic,
+    MQTT_MAILBOX, MqttPublish, fmt_dt, fmt_speed, fmt_x10, format_speed_dt, init_stack, mqtt_task,
+    net_task, topic,
 };
 use lightgate::ws2812::Ws2812;
 use lightgate::ws2812::colors::{BLUE, GREEN, OFF, RED};
@@ -29,10 +29,10 @@ use esp_hal::rtc_cntl::{Rtc, RwdtStage, RwdtStageAction};
 use esp_hal::time::Rate;
 // 别名解决与 embassy_time::Timer 的名称冲突；仅用于 trait 方法解析
 // （HW 定时器 .load_value() 等方法需要此 trait 在作用域内）
+use esp_hal::Async;
 use esp_hal::timer::Timer as HalTimer;
 use esp_hal::timer::systimer::{SystemTimer, Unit};
 use esp_hal::timer::timg::{MwdtStage, TimerGroup};
-use esp_hal::Async;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 use lightgate::{DHT22_ALIVE, GATE_ALIVE, MQTT_ALIVE};
@@ -95,7 +95,12 @@ const WDT_UNLOCK: u32 = 0x50D8_3AA1;
 /// RWDT 超时设 40s，用独立 RTC 时钟兜底（MWDT ISR 本身挂了也管）。
 #[handler(priority = Priority::Priority3)]
 fn wdt_supervisor() {
-    fn check_alive(counter: &AtomicU32, last: &AtomicU32, missed: &AtomicU32, max_missed: u32) -> bool {
+    fn check_alive(
+        counter: &AtomicU32,
+        last: &AtomicU32,
+        missed: &AtomicU32,
+        max_missed: u32,
+    ) -> bool {
         let cur = counter.load(Ordering::Relaxed);
         let prev = last.load(Ordering::Relaxed);
         if cur != prev {
@@ -269,42 +274,72 @@ async fn dht22_task(mut sensor: Dht22) {
     loop {
         DHT22_ALIVE.fetch_add(1, Ordering::Relaxed);
 
-        match sensor.read().await {
-            Ok((rh, temp)) => {
-                let t_abs = temp.unsigned_abs();
-                let sign = if temp < 0 { '-' } else { ' ' };
-                let sp = if sign == ' ' { "" } else { "-" };
-                esp_println::println!(
-                    "[dht22] RH={}.{}%  temp={}{}.{:02}°C",
-                    rh / 10,
-                    rh % 10,
-                    sp,
-                    t_abs / 10,
-                    t_abs % 10,
-                );
+        // ── 重试逻辑 ──────────────────────────────────────────────────
+        // DHT22 偶发 CRC/超时错误较常见（受电源噪声、时序抖动影响），
+        // 一次失败后立即重试可显著提高读取成功率，避免无谓等待 3 秒。
+        //
+        // 策略:
+        //   1. 首次读取（attempt 0）
+        //   2. 若失败，等待 500ms（DHT22 恢复时间）后重试
+        //   3. 最多重试 2 次（共 3 次尝试）
+        //   4. 全部失败 → 等待 3 秒后再进入下一轮
+        //   5. 任一次成功 → 正常等待 3 秒采样间隔
+        let mut success = false;
 
-                // 向 MQTT actor 发送发布请求（满则丢弃）
-                if MQTT_MAILBOX
-                    .try_send(MqttPublish {
-                        topic: topic("temp/state"),
-                        payload: fmt_x10(temp as i32),
-                    })
-                    .is_err()
-                {
-                    esp_println::println!("[dht22] MQTT mailbox full, dropping temp/state");
+        for attempt in 0..3 {
+            if attempt > 0 {
+                // 重试间隔至少 500ms，保障传感器恢复时间
+                Timer::after(Duration::from_millis(500)).await;
+            }
+
+            match sensor.read().await {
+                Ok((rh, temp)) => {
+                    let t_abs = temp.unsigned_abs();
+                    let sign = if temp < 0 { '-' } else { ' ' };
+                    let sp = if sign == ' ' { "" } else { "-" };
+                    esp_println::println!(
+                        "[dht22] RH={}.{}%  temp={}{}.{:02}°C",
+                        rh / 10,
+                        rh % 10,
+                        sp,
+                        t_abs / 10,
+                        t_abs % 10,
+                    );
+
+                    // 向 MQTT actor 发送发布请求（满则丢弃）
+                    if MQTT_MAILBOX
+                        .try_send(MqttPublish {
+                            topic: topic("temp/state"),
+                            payload: fmt_x10(temp as i32),
+                        })
+                        .is_err()
+                    {
+                        esp_println::println!("[dht22] MQTT mailbox full, dropping temp/state");
+                    }
+                    if MQTT_MAILBOX
+                        .try_send(MqttPublish {
+                            topic: topic("rh/state"),
+                            payload: fmt_x10(rh as i32),
+                        })
+                        .is_err()
+                    {
+                        esp_println::println!("[dht22] MQTT mailbox full, dropping rh/state");
+                    }
+
+                    success = true;
+                    break; // 读取成功，退出重试循环
                 }
-                if MQTT_MAILBOX
-                    .try_send(MqttPublish {
-                        topic: topic("rh/state"),
-                        payload: fmt_x10(rh as i32),
-                    })
-                    .is_err()
-                {
-                    esp_println::println!("[dht22] MQTT mailbox full, dropping rh/state");
+                Err(e) => {
+                    esp_println::println!("[dht22] attempt {}/3 failed: {:?}", attempt + 1, e);
                 }
             }
-            Err(e) => esp_println::println!("[dht22] error: {:?}", e),
         }
+
+        if !success {
+            esp_println::println!("[dht22] all 3 attempts exhausted, waiting 3s before next cycle");
+        }
+
+        // 固定采样间隔 ~3 秒
         Timer::after(Duration::from_secs(3)).await;
     }
 }
@@ -424,7 +459,8 @@ async fn main(spawner: Spawner) -> ! {
     let ws = Ws2812::new(led);
 
     spawner.spawn(gate_task(0, gate).expect("[init] spawn gate_task failed"));
-    spawner.spawn(gate_task(1, gate2).expect("[init] spawn gate_task(1) failed"));    spawner.spawn(led_task(ws).expect("[init] spawn led_task failed"));
+    spawner.spawn(gate_task(1, gate2).expect("[init] spawn gate_task(1) failed"));
+    spawner.spawn(led_task(ws).expect("[init] spawn led_task failed"));
     spawner.spawn(dht22_task(dht22).expect("[init] spawn dht22_task failed"));
     spawner.spawn(speed_actor().expect("[init] spawn speed_actor failed"));
     esp_println::println!("[init] All tasks spawned (calibration: L_eff=10mm default)");

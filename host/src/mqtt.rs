@@ -1,12 +1,14 @@
 use rumqttc::{AsyncClient, Event, Incoming, MqttOptions, Publish, QoS};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{broadcast, mpsc};
 
-/// 设备标识，必须与 esp32-hardware/src/mqtt.rs 中的 DEVICE_NONCE 保持一致。
-/// 更改时两边同步更新。
-const DEVICE_NONCE: &str = "a3f1";
+use lightgate_protocol::{DEVICE_NONCE, TOPIC_PREFIX};
 
-/// MQTT 事件（从 broker 收到的实时数据）
+/// 主机端 MQTT 通信模块
+///
+/// 建立到 MQTT broker 的连接，接收传感器事件并转发到广播通道，
+/// 同时提供命令通道用于向设备发送校准等指令。
 #[derive(Debug, Clone)]
 pub enum MqttEvent {
     /// 测速数据
@@ -26,6 +28,9 @@ pub enum MqttEvent {
         tau_offset_ns: i32,
     },
 }
+
+/// 广播通道丢包计数器（累计丢弃的 MQTT 事件数）
+pub static DROPPED_EVENTS: AtomicU64 = AtomicU64::new(0);
 
 /// 主机端 → MQTT 的命令
 #[derive(Debug, Clone)]
@@ -103,7 +108,7 @@ pub async fn start(
     broadcast::Sender<MqttEvent>,
     mpsc::Sender<MqttCommand>,
 ) {
-    let (event_tx, _) = broadcast::channel::<MqttEvent>(512);
+    let (event_tx, _) = broadcast::channel::<MqttEvent>(4096);
     let (cmd_tx, cmd_rx) = mpsc::channel::<MqttCommand>(32);
 
     let event_tx_clone = event_tx.clone();
@@ -123,7 +128,7 @@ async fn mqtt_loop(
     mut cmd_rx: mpsc::Receiver<MqttCommand>,
 ) {
     let client_id = format!("lightgate-host-{}", DEVICE_NONCE);
-    let prefix = format!("homeassistant/sensor/lightgate-{}", DEVICE_NONCE);
+    let prefix = format!("{}-{}", TOPIC_PREFIX, DEVICE_NONCE);
 
     loop {
         tracing::info!("connecting to MQTT broker {broker}:{port}...");
@@ -211,6 +216,14 @@ async fn mqtt_loop(
     }
 }
 
+/// Send an event to the broadcast channel, logging and counting drops.
+fn try_send(event_tx: &broadcast::Sender<MqttEvent>, event: MqttEvent) {
+    if let Err(_dropped) = event_tx.send(event) {
+        let total = DROPPED_EVENTS.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::warn!("MQTT broadcast channel full, event dropped (total: {total})");
+    }
+}
+
 fn handle_publish(p: &Publish, event_tx: &broadcast::Sender<MqttEvent>) {
     let payload = match std::str::from_utf8(&p.payload) {
         Ok(s) => s.trim(),
@@ -240,7 +253,7 @@ fn handle_publish(p: &Publish, event_tx: &broadcast::Sender<MqttEvent>) {
             (payload.parse::<f64>().unwrap_or(0.0), 0)
         };
         if speed_ms.is_finite() && speed_ms > 0.0 {
-            let _ = event_tx.send(MqttEvent::Speed { gate_id, speed_ms, dt_us: embedded_dt_us });
+            try_send(event_tx, MqttEvent::Speed { gate_id, speed_ms, dt_us: embedded_dt_us });
         } else {
             tracing::warn!("unparseable or zero speed on gate{gate_id}: '{payload}'");
         }
@@ -255,21 +268,21 @@ fn handle_publish(p: &Publish, event_tx: &broadcast::Sender<MqttEvent>) {
         match payload.parse::<f64>() {
             Ok(dt_ms) if dt_ms.is_finite() && dt_ms >= 0.0 => {
                 let dt_us = (dt_ms * 1000.0 + 0.5) as u64;
-                let _ = event_tx.send(MqttEvent::Speed { gate_id, speed_ms: 0.0, dt_us });
+                try_send(event_tx, MqttEvent::Speed { gate_id, speed_ms: 0.0, dt_us });
             }
             _ => tracing::warn!("unparseable dt on gate{gate_id}: '{payload}'"),
         }
     } else if topic.ends_with("/temp/state") {
         match payload.parse::<f64>() {
             Ok(temp_c) if temp_c.is_finite() => {
-                let _ = event_tx.send(MqttEvent::Temperature { temp_c });
+                try_send(event_tx, MqttEvent::Temperature { temp_c });
             }
             _ => tracing::warn!("unparseable temperature: '{payload}'"),
         }
     } else if topic.ends_with("/rh/state") {
         match payload.parse::<f64>() {
             Ok(rh_pct) if rh_pct.is_finite() => {
-                let _ = event_tx.send(MqttEvent::Humidity { rh_pct });
+                try_send(event_tx, MqttEvent::Humidity { rh_pct });
             }
             _ => tracing::warn!("unparseable humidity: '{payload}'"),
         }
@@ -281,7 +294,7 @@ fn handle_publish(p: &Publish, event_tx: &broadcast::Sender<MqttEvent>) {
         }
         match (parts[0].parse::<u8>(), parts[1].parse::<i32>(), parts[2].parse::<i32>()) {
             (Ok(gate_id), Ok(l_eff_um), Ok(tau_offset_ns)) => {
-                let _ = event_tx.send(MqttEvent::CalibrationState { gate_id, l_eff_um, tau_offset_ns });
+                try_send(event_tx, MqttEvent::CalibrationState { gate_id, l_eff_um, tau_offset_ns });
             }
             _ => tracing::warn!("unparseable cal/state fields: '{payload}'"),
         }

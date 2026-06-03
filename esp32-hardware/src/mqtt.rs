@@ -6,9 +6,9 @@ extern crate alloc;
 
 use alloc::string::String;
 
+use core::fmt::Write;
 use core::str::FromStr;
 use core::sync::atomic::Ordering;
-use core::fmt::Write;
 
 use embassy_net::dns::{DnsQueryType, DnsSocket};
 use embassy_net::tcp::TcpSocket;
@@ -18,7 +18,9 @@ use embassy_sync::channel::Channel;
 use embassy_time::{Duration, Timer, with_timeout};
 use esp_radio::wifi::scan::ScanConfig;
 use esp_radio::wifi::sta::StationConfig;
-use esp_radio::wifi::{AuthenticationMethod, Config as WifiConfig, PowerSaveMode, Ssid, WifiController};
+use esp_radio::wifi::{
+    AuthenticationMethod, Config as WifiConfig, PowerSaveMode, Ssid, WifiController,
+};
 use heapless::String as HString;
 use minimq::{ConfigBuilder, Publication, QoS, Session, SubscriptionOptions, TopicFilter, Will};
 use static_cell::StaticCell;
@@ -26,18 +28,43 @@ use static_cell::StaticCell;
 use crate::MQTT_ALIVE;
 use crate::calibration;
 
+use lightgate_protocol::{DEVICE_NONCE, TOPIC_PREFIX};
+
 // ── 凭据 ───────────────────────────────────────────────────────────────
-// NOTE: WiFi 凭据和 MQTT broker 地址硬编码，仅适用于局域网受信环境。
-// WiFi 密码和 MQTT 数据均明文传输（无 TLS）。
-// 生产部署应考虑：
+// 配置来源: cfg.toml (由 build.rs 在编译时通过环境变量注入)。
+// 生产部署考虑:
 //   - MQTT 端口 8883 + TLS
 //   - MQTT 用户名/密码认证
 //   - Broker ACL 限制 cmd/# 的发布权限
-const DEVICE_NONCE: &str = "a3f1";
-const WIFI_SSID: &str = "genshin";
-const WIFI_PASS: &str = "1145141919810";
-const BROKER_HOST: &str = "192.168.137.1";
-const BROKER_PORT: u16 = 1883;
+// 单元测试使用固定值, 不依赖 cfg.toml。
+cfg_if::cfg_if! {
+    if #[cfg(test)] {
+        const WIFI_SSID: &str = "genshin";
+        const WIFI_PASS: &str = "1145141919810";
+        const BROKER_HOST: &str = "192.168.137.1";
+        const BROKER_PORT: u16 = 1883;
+    } else {
+        const WIFI_SSID: &str = option_env!("LIGHTGATE_WIFI_SSID").unwrap_or("genshin");
+        const WIFI_PASS: &str = option_env!("LIGHTGATE_WIFI_PASS").unwrap_or("1145141919810");
+        const BROKER_HOST: &str = option_env!("LIGHTGATE_BROKER_HOST").unwrap_or("192.168.137.1");
+        const BROKER_PORT: u16 = {
+            // 编译时解析端口号, Rust 1.88 支持 const 算术和索引。
+            match option_env!("LIGHTGATE_BROKER_PORT") {
+                Some(s) => {
+                    let bytes = s.as_bytes();
+                    let mut n: u16 = 0;
+                    let mut i = 0;
+                    while i < bytes.len() && bytes[i] >= b'0' && bytes[i] <= b'9' {
+                        n = n * 10 + (bytes[i] - b'0') as u16;
+                        i += 1;
+                    }
+                    if i == bytes.len() && i > 0 { n } else { 1883 }
+                }
+                None => 1883,
+            }
+        };
+    }
+}
 
 // ── 发布消息类型 ─────────────────────────────────────────────────────
 /// MQTT actor 的发布请求。
@@ -153,10 +180,10 @@ async fn wifi_connect_and_wait(ctrl: &mut WifiController<'_>, retry_count: &mut 
             }
             Err(e) => {
                 let delay_s = if *retry_count <= 4 {
-                        3u64 << *retry_count // 3, 6, 12, 24, 48
-                    } else {
-                        60
-                    };
+                    3u64 << *retry_count // 3, 6, 12, 24, 48
+                } else {
+                    60
+                };
                 *retry_count = retry_count.saturating_add(1);
                 esp_println::println!(
                     "[wifi] connect failed: {:?}, retry #{}, waiting {}s...",
@@ -345,7 +372,11 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
         esp_println::println!("[mqtt] subscribe cmd error: {:?}", e);
         return Err(());
     }
-    esp_println::println!("[mqtt] subscribed to {} and {}", cal_set_topic.as_str(), cal_get_topic.as_str());
+    esp_println::println!(
+        "[mqtt] subscribed to {} and {}",
+        cal_set_topic.as_str(),
+        cal_get_topic.as_str()
+    );
 
     // ── Actor 循环 ─────────────────────────────────────────────
     // 设计目标：最低延迟（优先于最低 CPU 占用）。
@@ -402,14 +433,10 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
 // ── 校准命令处理 ─────────────────────────────────────────────────────────
 
 /// 处理来自 broker 的 MQTT 命令（校准设置/查询）
-async fn handle_inbound_publish<IO>(
-    mqtt: &mut Session<'_, IO>,
-    topic: &str,
-    payload: &str,
-) where
+async fn handle_inbound_publish<IO>(mqtt: &mut Session<'_, IO>, topic: &str, payload: &str)
+where
     IO: minimq::Io,
 {
-
     if topic.ends_with("cal/set") {
         // payload: "gate_id,l_eff_um,tau_offset_ns"
         if let Some((gate_id, l_eff_um, tau_offset_ns)) = parse_cal_set(payload) {
@@ -457,10 +484,7 @@ where
 
     let state_topic = topic("cal/state");
     if let Err(e) = mqtt
-        .publish(
-            Publication::new(state_topic.as_str(), payload.as_str())
-                .qos(QoS::AtLeastOnce),
-        )
+        .publish(Publication::new(state_topic.as_str(), payload.as_str()).qos(QoS::AtLeastOnce))
         .await
     {
         esp_println::println!("[mqtt] cal/state publish error: {:?}", e);
@@ -476,10 +500,11 @@ where
 
 // ── Topic 构造 ─────────────────────────────────────────────────────────
 
-/// 拼接完整 topic：`homeassistant/sensor/lightgate-{nonce}/{suffix}`
+/// 拼接完整 topic：`{TOPIC_PREFIX}-{DEVICE_NONCE}/{suffix}`
 pub fn topic(suffix: &str) -> HString<64> {
     let mut t = HString::new();
-    if t.push_str("homeassistant/sensor/lightgate-").is_err()
+    if t.push_str(TOPIC_PREFIX).is_err()
+        || t.push('-').is_err()
         || t.push_str(DEVICE_NONCE).is_err()
         || t.push('/').is_err()
         || t.push_str(suffix).is_err()
@@ -759,8 +784,11 @@ mod tests {
 
     fn format_cal_ack(gate_id: usize, l_eff_um: i32, tau_offset_ns: i32) -> HString<64> {
         let mut payload = HString::<64>::new();
-        core::fmt::write(&mut payload, format_args!("{},{},{}", gate_id, l_eff_um, tau_offset_ns))
-            .ok();
+        core::fmt::write(
+            &mut payload,
+            format_args!("{},{},{}", gate_id, l_eff_um, tau_offset_ns),
+        )
+        .ok();
         payload
     }
 
@@ -885,14 +913,8 @@ mod tests {
             })
             .ok();
 
-        assert_eq!(
-            MQTT_MAILBOX.try_receive().unwrap().topic.as_str(),
-            "first"
-        );
-        assert_eq!(
-            MQTT_MAILBOX.try_receive().unwrap().topic.as_str(),
-            "second"
-        );
+        assert_eq!(MQTT_MAILBOX.try_receive().unwrap().topic.as_str(), "first");
+        assert_eq!(MQTT_MAILBOX.try_receive().unwrap().topic.as_str(), "second");
         assert!(MQTT_MAILBOX.is_empty());
     }
 

@@ -1,0 +1,8 @@
+[wifi]
+ssid = "genshin"
+password = "1145141919810"
+
+[mqtt]
+broker = "192.168.137.1"
+port = 1883
+client_nonce = "a3f1"

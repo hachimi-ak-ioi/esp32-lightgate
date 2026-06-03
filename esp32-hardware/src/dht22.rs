@@ -15,8 +15,8 @@
 //!（80 MHz 源时钟 ÷ 80 分频），即 `ticks_per_us = 1`。
 
 use embassy_time::{Duration, Timer};
-use esp_hal::rmt::{Channel as RmtChannel, PulseCode, Rx};
 use esp_hal::Async;
+use esp_hal::rmt::{Channel as RmtChannel, PulseCode, Rx};
 
 /// RMT 接收缓冲区（64 entry × 4 B = 256 B，刚好在栈限制内）。
 /// DHT22 完整传输最多产生 1（同步高）+ 1（应答低）+ 1（应答高）+ 40 × 2（数据边沿）= 83 个电平区间，
@@ -215,8 +215,7 @@ mod tests {
             for bit in 0..8 {
                 let is_one = (byte >> (7 - bit)) & 1 == 1;
                 let data_dur = if is_one { 70 * tp } else { 26 * tp };
-                pulses[i * 8 + bit] =
-                    PulseCode::new(Level::Low, 50 * tp, Level::High, data_dur);
+                pulses[i * 8 + bit] = PulseCode::new(Level::Low, 50 * tp, Level::High, data_dur);
             }
         }
         pulses
@@ -230,8 +229,7 @@ mod tests {
             for bit in 0..8 {
                 let is_one = (byte >> (7 - bit)) & 1 == 1;
                 let data_dur = if is_one { 70 * tp } else { 26 * tp };
-                pulses[i * 8 + bit] =
-                    PulseCode::new(Level::High, data_dur, Level::Low, 50 * tp);
+                pulses[i * 8 + bit] = PulseCode::new(Level::High, data_dur, Level::Low, 50 * tp);
             }
         }
         pulses
@@ -614,9 +612,6 @@ mod tests {
     #[test]
     fn test_parse_pulses_timeout_integration() {
         let dht22 = unsafe { dht22_no_hw(1) };
-        assert_eq!(
-            dht22.parse_pulses(&[]),
-            Err(Error::Timeout)
-        );
+        assert_eq!(dht22.parse_pulses(&[]), Err(Error::Timeout));
     }
 }

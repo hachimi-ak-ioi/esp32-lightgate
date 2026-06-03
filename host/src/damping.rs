@@ -8,6 +8,20 @@
 
 use std::time::{Duration, Instant};
 
+// ── Clock abstraction (enables deterministic time in tests) ─────────────
+
+pub trait Clock {
+    fn now(&self) -> Instant;
+}
+
+pub struct RealClock;
+
+impl Clock for RealClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
 /// 同一门连续两次遮光视为同一滑块通过的最大时间间隔
 const PAIR_WINDOW: Duration = Duration::from_millis(500);
 /// 事件日志最大行数
@@ -96,7 +110,7 @@ impl DampingState {
 
 // ── 实验状态机 ───────────────────────────────────────────────────────────
 
-pub struct DampingExperiment {
+pub struct DampingExperiment<C: Clock = RealClock> {
     state: DampingState,
     /// 每门待配对的速度值（最多缓冲一个，收到第二个立即配对）
     pending: [Vec<f64>; 2],
@@ -105,10 +119,12 @@ pub struct DampingExperiment {
     /// 方向追踪：上一个通过的 gate id 和当前方向
     last_gate: Option<u8>,
     current_direction: i8,
+    /// 时钟源（用于控制时间流逝，测试时注入 MockClock）
+    clock: C,
 }
 
-impl DampingExperiment {
-    pub fn new() -> Self {
+impl<C: Clock> DampingExperiment<C> {
+    pub fn with_clock(clock: C) -> Self {
         Self {
             state: DampingState {
                 phase: Phase::Idle,
@@ -126,6 +142,7 @@ impl DampingExperiment {
             last_pending_time: [None, None],
             last_gate: None,
             current_direction: 1,
+            clock,
         }
     }
 
@@ -201,7 +218,7 @@ impl DampingExperiment {
             return (false, &self.state);
         }
 
-        let now = Instant::now();
+        let now = self.clock.now();
 
         // 清理超时未配对的旧值（500ms 窗口）
         if let Some(t) = self.last_pending_time[g] {
@@ -343,9 +360,15 @@ impl DampingExperiment {
     }
 }
 
-impl Default for DampingExperiment {
+impl Default for DampingExperiment<RealClock> {
     fn default() -> Self {
-        Self::new()
+        Self::with_clock(RealClock)
+    }
+}
+
+impl DampingExperiment<RealClock> {
+    pub fn new() -> Self {
+        Self::default()
     }
 }
 
@@ -354,6 +377,29 @@ impl Default for DampingExperiment {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    // ── MockClock: deterministic time for tests ──────────────────────
+
+    struct MockClock {
+        now: Cell<Instant>,
+    }
+
+    impl MockClock {
+        fn new() -> Self {
+            Self { now: Cell::new(Instant::now()) }
+        }
+
+        fn advance(&self, d: Duration) {
+            self.now.set(self.now.get() + d);
+        }
+    }
+
+    impl Clock for MockClock {
+        fn now(&self) -> Instant {
+            self.now.get()
+        }
+    }
 
     fn run_pass(exp: &mut DampingExperiment, gate: u8, speeds: [f64; 2]) -> (bool, DampingState) {
         let (p1, _) = exp.feed_speed(gate, speeds[0]);
@@ -557,22 +603,27 @@ mod tests {
 
     #[test]
     fn test_pending_cleanup_on_timeout() {
-        let mut exp = DampingExperiment::new();
+        let clock = MockClock::new();
+        let mut exp = DampingExperiment::with_clock(clock);
         exp.start(200.0).unwrap();
 
-        // Send one遮光条 but not the second → should be cleaned up
+        // Send one speed for Gate 0 → pending[0] holds 1 value
         exp.feed_speed(0, 0.5);
+        assert_eq!(exp.pending[0].len(), 1);
 
-        // Force timeout by manipulating last_pending_time directly
-        // (The pair window is 500ms, so advancing clock is hard in unit tests)
-        // Instead verify: sending a new pair on same gate >500ms later doesn't
-        // include the stale first value.
-        // We test this indirectly: the first value should be cleaned up,
-        // so the paired speed should be the new pair's average.
-        // But we can't wait 500ms in unit tests easily.
-        // Minimal check: expired pending doesn't crash.
-        let s = exp.state();
-        assert_eq!(s.passes.len(), 0);
+        // Advance clock past PAIR_WINDOW (500ms)
+        exp.clock.advance(PAIR_WINDOW + Duration::from_millis(1));
+
+        // Send a second speed on the same gate → old value should be cleared
+        // before pushing, so pending still has only 1 element after the push
+        exp.feed_speed(0, 0.51);
+        assert_eq!(exp.pending[0].len(), 1);
+
+        // Now send a third value → this should pair with the second, creating a pass
+        let (paired, s) = exp.feed_speed(0, 0.52);
+        assert!(paired);
+        assert_eq!(s.passes.len(), 1);
+        assert!((s.passes[0].speed - 0.515).abs() < 1e-9); // (0.51 + 0.52) / 2
     }
 
     #[test]
