@@ -7,17 +7,9 @@
 //! Gate 1 → 粘合体 A+B (v_after_a, v_after_b)，2 对
 //! 动量守恒验证: m₁v₁ ≈ (m₁+m₂)v_after
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-const PAIR_WINDOW: Duration = Duration::from_millis(500);
-const MAX_LOG_LINES: usize = 200;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Phase {
-    Idle,
-    Running,
-    Complete,
-}
+use crate::experiment::{Phase, PairingExperiment};
 
 #[derive(Clone)]
 pub struct InelasticState {
@@ -210,89 +202,8 @@ impl InelasticExperiment {
 
     /// Gate 0: 最多 1 对 → v1. Gate 1: 最多 2 对 → v_after_a, v_after_b.
     pub fn feed_speed(&mut self, gate_id: u8, speed_ms: f64) -> (bool, InelasticState) {
-        if self.phase != Phase::Running {
-            return (false, self.state());
-        }
-        if gate_id > 1 || !speed_ms.is_finite() || speed_ms <= 0.0 {
-            return (false, self.state());
-        }
-
-        let g = gate_id as usize;
-        let max_pairs: u8 = if g == 0 { 1 } else { 2 };
-        let now = Instant::now();
-
-        let paired = if let (Some(pending_time), Some(pending_speed)) = self.pending[g] {
-            let elapsed = now
-                .checked_duration_since(pending_time)
-                .unwrap_or(Duration::ZERO);
-            if elapsed <= PAIR_WINDOW && pending_speed > 0.0 {
-                let avg = (pending_speed + speed_ms) / 2.0;
-
-                if self.gate_pair_count[g] >= max_pairs {
-                    self.pending[g] = (None, None);
-                    self.add_log(format!("Gate{} 额外配对忽略", gate_id));
-                    return (false, self.state());
-                }
-
-                let count = self.gate_pair_count[g];
-                match (g, count) {
-                    (0, 0) => self.v1 = Some(avg),
-                    (1, 0) => self.v_after_a = Some(avg),
-                    (1, 1) => self.v_after_b = Some(avg),
-                    _ => unreachable!(),
-                }
-                self.gate_pair_count[g] += 1;
-                self.pending[g] = (None, None);
-
-                let label = match (g, count) {
-                    (0, 0) => "v₁",
-                    (1, 0) => "v_after_a",
-                    (1, 1) => "v_after_b",
-                    _ => "?",
-                };
-                self.add_log(format!(
-                    "{} = {:.3} m/s  (α: {:.3}, β: {:.3})",
-                    label, avg, pending_speed, speed_ms,
-                ));
-
-                if self.v1.is_some() && self.v_after_a.is_some() && self.v_after_b.is_some() {
-                    self.phase = Phase::Complete;
-                    self.add_log("完全非弹性碰撞数据采集完成！".into());
-                }
-
-                true
-            } else {
-                self.add_log(format!(
-                    "Gate{} 配对超时 (间隔 {:.0}ms)，丢弃旧值 {:.3}",
-                    gate_id,
-                    elapsed.as_millis(),
-                    pending_speed,
-                ));
-                false
-            }
-        } else {
-            false
-        };
-
-        if !paired {
-            let slider = if g == 0 { "m₁" } else { "粘合体" };
-            self.add_log(format!(
-                "← 收到 {} → Gate{}: {:.3} m/s",
-                slider, gate_id, speed_ms
-            ));
-            self.pending[g] = (Some(now), Some(speed_ms));
-        }
-
+        let paired = self.feed_speed_impl(gate_id, speed_ms, Instant::now()).is_some();
         (paired, self.state())
-    }
-
-    fn add_log(&mut self, text: String) {
-        let ts = chrono::Local::now().format("%H:%M:%S").to_string();
-        self.log.push(format!("{} {}", ts, text));
-        if self.log.len() > MAX_LOG_LINES {
-            let excess = self.log.len() - MAX_LOG_LINES;
-            self.log.drain(0..excess);
-        }
     }
 
     fn compute(
@@ -356,6 +267,85 @@ impl InelasticExperiment {
             ke_before, ke_after, ke_loss_pct,
             consistency_pct,
         )
+    }
+}
+
+// ── PairingExperiment trait 实现 ─────────────────────────────────────────
+
+impl PairingExperiment for InelasticExperiment {
+    type PairedEvent = bool;
+
+    fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    fn pending_info(&self, gate: u8) -> Option<(Instant, f64)> {
+        let g = gate as usize;
+        match self.pending[g] {
+            (Some(ts), Some(speed)) => Some((ts, speed)),
+            _ => None,
+        }
+    }
+
+    fn set_pending_info(&mut self, gate: u8, value: Option<(Instant, f64)>) {
+        let g = gate as usize;
+        self.pending[g] = match value {
+            Some((ts, speed)) => (Some(ts), Some(speed)),
+            None => (None, None),
+        };
+    }
+
+    fn log_messages_mut(&mut self) -> &mut Vec<String> {
+        &mut self.log
+    }
+
+    fn gate_pair_count(&self, gate: u8) -> u8 {
+        self.gate_pair_count[gate as usize]
+    }
+
+    fn set_gate_pair_count(&mut self, gate: u8, count: u8) {
+        self.gate_pair_count[gate as usize] = count;
+    }
+
+    fn max_pairs_per_gate(&self, gate: u8) -> u8 {
+        if gate == 0 { 1 } else { 2 }
+    }
+
+    fn gate_slider_label(&self, gate: u8) -> &'static str {
+        if gate == 0 { "m₁" } else { "粘合体" }
+    }
+
+    fn on_paired(
+        &mut self,
+        gate_id: u8,
+        avg_speed: f64,
+        raw: [f64; 2],
+    ) -> Option<bool> {
+        let count = self.gate_pair_count(gate_id);
+        match (gate_id, count) {
+            (0, 0) => self.v1 = Some(avg_speed),
+            (1, 0) => self.v_after_a = Some(avg_speed),
+            (1, 1) => self.v_after_b = Some(avg_speed),
+            _ => return None,
+        }
+        let label = match (gate_id, count) {
+            (0, 0) => "v₁",
+            (1, 0) => "v_after_a",
+            (1, 1) => "v_after_b",
+            _ => "?",
+        };
+        self.add_log(format!(
+            "{} = {:.3} m/s  (α: {:.3}, β: {:.3})",
+            label, avg_speed, raw[0], raw[1],
+        ));
+        Some(true)
+    }
+
+    fn check_complete(&mut self) {
+        if self.v1.is_some() && self.v_after_a.is_some() && self.v_after_b.is_some() {
+            self.phase = Phase::Complete;
+            self.add_log("完全非弹性碰撞数据采集完成！".into());
+        }
     }
 }
 

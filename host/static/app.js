@@ -1,52 +1,5 @@
 // LightGate — app (dashboard + calibration)
 
-const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-const wsUrl = `${wsProto}//${location.host}/ws`;
-
-let ws = null;
-let reconnectTimer = null;
-let reconnectAttempts = 0;
-const MAX_RECONNECT_DELAY = 30000;
-
-function connectWS() {
-  if (ws && ws.readyState === WebSocket.OPEN) return;
-  ws = new WebSocket(wsUrl);
-  ws.onopen = () => { reconnectAttempts = 0; setMqttStatus('connected'); };
-  ws.onclose = () => {
-    setMqttStatus('disconnected');
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), MAX_RECONNECT_DELAY);
-    reconnectAttempts++;
-    reconnectTimer = setTimeout(connectWS, delay);
-  };
-  ws.onerror = () => {};
-  ws.onmessage = (e) => {
-    try { handleMessage(JSON.parse(e.data)); }
-    catch (_) {}
-  };
-}
-
-function cleanupWS() {
-  if (reconnectTimer) clearTimeout(reconnectTimer);
-  if (ws) { ws.onclose = null; ws.close(); ws = null; }
-}
-
-function api(path, body) {
-  return fetch(path, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: body ? JSON.stringify(body) : undefined,
-  }).then(async r => {
-    if (!r.ok) {
-      const text = await r.text().catch(() => '');
-      let msg;
-      try { msg = JSON.parse(text).msg || r.statusText; } catch (_) { msg = text || r.statusText; }
-      throw new Error(msg);
-    }
-    return r.json();
-  }).catch(e => ({ ok: false, msg: String(e.message || e) }));
-}
-
 let currentGate = 0;
 let pendingCaptured = null;
 let capturedOnce = false;
@@ -113,15 +66,6 @@ function handleMessage(msg) {
     updateCalStatus(msg);
     return;
   }
-}
-
-function setMqttStatus(status) {
-  const el = document.getElementById('mqtt-status');
-  if (!el) return;
-  el.className = 'status-dot';
-  if (status === 'connected') { el.classList.add('status-connected'); el.textContent = '已连接'; }
-  else if (status === 'disconnected') { el.classList.add('status-disconnected'); el.textContent = '断开'; }
-  else { el.classList.add('status-unknown'); el.textContent = '连接中'; }
 }
 
 function updateDashboard(msg) {
@@ -445,6 +389,17 @@ window.addEventListener('DOMContentLoaded', () => {
   renderCalFormulas();
   initFitChart();
   loadRunHistory();
+  setWsMessageHandler(handleMessage);
   connectWS();
+  document.getElementById('btn-gate-0')?.addEventListener('click', () => selectGate(0));
+  document.getElementById('btn-gate-1')?.addEventListener('click', () => selectGate(1));
+  document.getElementById('btn-ready')?.addEventListener('click', readySample);
+  document.getElementById('btn-confirm')?.addEventListener('click', confirmSample);
+  document.getElementById('btn-discard')?.addEventListener('click', discardSample);
+  document.getElementById('btn-fit')?.addEventListener('click', runFit);
+  document.getElementById('btn-push')?.addEventListener('click', pushToESP32);
+  document.getElementById('btn-save')?.addEventListener('click', saveLocal);
+  document.getElementById('btn-export')?.addEventListener('click', exportRun);
+  document.getElementById('btn-query-esp32')?.addEventListener('click', queryESP32);
 });
 window.addEventListener('beforeunload', cleanupWS);

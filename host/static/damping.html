@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>阻尼衰减 — LightGate</title>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+<script src="/static/lightgate-common.js"></script>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -25,10 +26,10 @@
       <input type="number" id="m1-input" value="200" min="1" max="2000" step="1">
     </div>
     <div class="btn-group">
-      <button class="btn btn-ok" id="btn-start" onclick="startExperiment()">开始</button>
-      <button class="btn btn-warn" id="btn-stop" onclick="stopExperiment()" disabled>停止</button>
-      <button class="btn" id="btn-reset" onclick="resetExperiment()" disabled>重置</button>
-      <button class="btn btn-sm" id="btn-flip" onclick="flipSign()" disabled title="翻转所有已记录的方向">⇄ 翻转方向</button>
+      <button class="btn btn-ok" id="btn-start">开始</button>
+      <button class="btn btn-warn" id="btn-stop" disabled>停止</button>
+      <button class="btn" id="btn-reset" disabled>重置</button>
+      <button class="btn btn-sm" id="btn-flip" disabled title="翻转所有已记录的方向">⇄ 翻转方向</button>
     </div>
     <div id="feedback" class="feedback"></div>
   </div>

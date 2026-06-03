@@ -6,6 +6,7 @@
 <title>动量守恒 — LightGate</title>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
 <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="/static/lightgate-common.js"></script>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -31,8 +32,8 @@
         <input type="number" id="m2-input" value="150" min="1" max="5000" step="1">
       </div>
       <div class="config-btns">
-        <button class="btn btn-ok btn-lg" id="btn-start" onclick="startExperiment()">开始</button>
-        <button class="btn btn-lg" id="btn-reset" onclick="resetExperiment()" disabled>重置</button>
+        <button class="btn btn-ok btn-lg" id="btn-start">开始</button>
+        <button class="btn btn-lg" id="btn-reset" disabled>重置</button>
       </div>
       <span id="feedback" class="feedback"></span>
     </div>
@@ -49,17 +50,17 @@
             <span class="speed-label">v&#x2081;</span>
             <span class="speed-num muted" id="val-v1">--</span>
             <span class="speed-label-unit">m/s</span>
-            <button class="btn btn-sm sign-btn sign-pos" id="sign-v1" onclick="toggleSign('v1')" disabled>+</button>
+            <button class="btn btn-sm sign-btn sign-pos" id="sign-v1" disabled>+</button>
             <input class="override-input" id="ovr-v1" type="number" step="0.001" min="0.001" placeholder="填">
-            <button class="btn btn-sm override-btn" id="ovrbtn-v1" onclick="setOverride('v1')" disabled>设</button>
+            <button class="btn btn-sm override-btn" id="ovrbtn-v1" disabled>设</button>
           </div>
           <div class="speed-row" id="row-v1p">
             <span class="speed-label">v&#x2081;'</span>
             <span class="speed-num muted" id="val-v1p">--</span>
             <span class="speed-label-unit">m/s</span>
-            <button class="btn btn-sm sign-btn sign-pos" id="sign-v1p" onclick="toggleSign('v1p')" disabled>+</button>
+            <button class="btn btn-sm sign-btn sign-pos" id="sign-v1p" disabled>+</button>
             <input class="override-input" id="ovr-v1p" type="number" step="0.001" min="0.001" placeholder="填">
-            <button class="btn btn-sm override-btn" id="ovrbtn-v1p" onclick="setOverride('v1p')" disabled>设</button>
+            <button class="btn btn-sm override-btn" id="ovrbtn-v1p" disabled>设</button>
           </div>
         </div>
       </div>
@@ -71,17 +72,17 @@
             <span class="speed-label">v&#x2082;</span>
             <span class="speed-num muted" id="val-v2">--</span>
             <span class="speed-label-unit">m/s</span>
-            <button class="btn btn-sm sign-btn sign-pos" id="sign-v2" onclick="toggleSign('v2')" disabled>+</button>
+            <button class="btn btn-sm sign-btn sign-pos" id="sign-v2" disabled>+</button>
             <input class="override-input" id="ovr-v2" type="number" step="0.001" min="0.001" placeholder="填">
-            <button class="btn btn-sm override-btn" id="ovrbtn-v2" onclick="setOverride('v2')" disabled>设</button>
+            <button class="btn btn-sm override-btn" id="ovrbtn-v2" disabled>设</button>
           </div>
           <div class="speed-row" id="row-v2p">
             <span class="speed-label">v&#x2082;'</span>
             <span class="speed-num muted" id="val-v2p">--</span>
             <span class="speed-label-unit">m/s</span>
-            <button class="btn btn-sm sign-btn sign-pos" id="sign-v2p" onclick="toggleSign('v2p')" disabled>+</button>
+            <button class="btn btn-sm sign-btn sign-pos" id="sign-v2p" disabled>+</button>
             <input class="override-input" id="ovr-v2p" type="number" step="0.001" min="0.001" placeholder="填">
-            <button class="btn btn-sm override-btn" id="ovrbtn-v2p" onclick="setOverride('v2p')" disabled>设</button>
+            <button class="btn btn-sm override-btn" id="ovrbtn-v2p" disabled>设</button>
           </div>
         </div>
       </div>

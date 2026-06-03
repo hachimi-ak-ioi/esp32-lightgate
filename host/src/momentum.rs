@@ -7,24 +7,9 @@
 //! Gate1 → 滑块 m₂（碰前 v₂，碰后 v₂'）
 //! 动量守恒验证: m₁v₁ + m₂v₂ ≈ m₁v₁' + m₂v₂'
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-/// 同一门连续两次遮光视为同一滑块通过的最大时间间隔
-const PAIR_WINDOW: Duration = Duration::from_millis(500);
-/// 事件日志最大行数（超出时截断旧条目，防止内存无限增长）
-const MAX_LOG_LINES: usize = 200;
-
-// ── 实验阶段 ─────────────────────────────────────────────────────────────
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Phase {
-    /// 未开始
-    Idle,
-    /// 实验中——等待数据
-    Running,
-    /// 采集完成 (4 对均完成)
-    Complete,
-}
+use crate::experiment::{Phase, PairingExperiment};
 
 // ── 速度槽位 ─────────────────────────────────────────────────────────────
 
@@ -288,110 +273,8 @@ impl MomentumExperiment {
     /// 返回 `(Option<PairingEvent>, MomentumState)` —
     /// 如果有配对成功则返回配对事件，始终返回完整状态。
     pub fn feed_speed(&mut self, gate_id: u8, speed_ms: f64) -> (Option<PairingEvent>, MomentumState) {
-        if self.phase != Phase::Running {
-            return (None, self.state());
-        }
-        if gate_id > 1 || !speed_ms.is_finite() || speed_ms <= 0.0 {
-            return (None, self.state());
-        }
-
-        let g = gate_id as usize;
-        let now = Instant::now();
-
-        // 检查是否有待配对的 speed 且在时间窗口内
-        let paired = if let (Some(pending_time), Some(pending_speed)) = self.pending[g] {
-            let elapsed = now.checked_duration_since(pending_time).unwrap_or(Duration::ZERO);
-            if elapsed <= PAIR_WINDOW && pending_speed > 0.0 {
-                // ── 配对成功 ──
-                let avg = (pending_speed + speed_ms) / 2.0;
-                let count = self.gate_pair_count[g];
-
-                // 按顺序分配槽位: 第 1 对→碰前，第 2 对→碰后
-                let which = match (g, count) {
-                    (0, 0) => SpeedSlot::V1,
-                    (0, 1) => SpeedSlot::V1P,
-                    (1, 0) => SpeedSlot::V2,
-                    (1, 1) => SpeedSlot::V2P,
-                    _ => {
-                        // 超出预期对数，忽略
-                        self.pending[g] = (None, None);
-                        self.add_log(format!(
-                            "⚠️ Gate{} 额外配对忽略 (已有 {} 对)",
-                            gate_id, count
-                        ));
-                        return (None, self.state());
-                    }
-                };
-
-                // 写入对应槽位
-                match which {
-                    SpeedSlot::V1 => self.v1 = Some(avg),
-                    SpeedSlot::V1P => self.v1p = Some(avg),
-                    SpeedSlot::V2 => self.v2 = Some(avg),
-                    SpeedSlot::V2P => self.v2p = Some(avg),
-                }
-                self.gate_pair_count[g] += 1;
-                self.pending[g] = (None, None);
-
-                self.add_log(format!(
-                    "✓ {} = {:.3} m/s  (α: {:.3}, β: {:.3})",
-                    which.label(),
-                    avg,
-                    pending_speed,
-                    speed_ms,
-                ));
-
-                let event = PairingEvent {
-                    gate: gate_id,
-                    avg_speed: avg,
-                    raw: [pending_speed, speed_ms],
-                    which,
-                };
-
-                // 检查实验是否完成（所有 4 个速度值均非空，含手动覆盖填写的值）
-                if self.v1.is_some() && self.v1p.is_some() && self.v2.is_some() && self.v2p.is_some() {
-                    self.phase = Phase::Complete;
-                    self.add_log("★ 动量守恒数据采集完成！".into());
-                }
-
-                Some(event)
-            } else {
-                // 超时未配对 → 旧值过期，记录单次并覆盖 pending
-                self.add_log(format!(
-                    "⏰ Gate{} 配对超时 (间隔 {:.0}ms)，丢弃旧值 {:.3}",
-                    gate_id,
-                    elapsed.as_millis(),
-                    pending_speed,
-                ));
-                None
-            }
-        } else {
-            None
-        };
-
-        // 如果没有配对，将当前值设为待配对
-        if paired.is_none() {
-            let slider = if gate_id == 0 { "m₁" } else { "m₂" };
-            self.add_log(format!(
-                "← 收到 {} → Gate{}: {:.3} m/s",
-                slider, gate_id, speed_ms
-            ));
-            self.pending[g] = (Some(now), Some(speed_ms));
-        }
-
-        (paired, self.state())
-    }
-
-    // ── 内部 ─────────────────────────────────────────────────────────────
-
-    fn add_log(&mut self, text: String) {
-        let ts = chrono::Local::now().format("%H:%M:%S").to_string();
-        self.log.push(format!("{} {}", ts, text));
-        // 超出上限时截断旧条目，防止内存无限增长
-        if self.log.len() > MAX_LOG_LINES {
-            let excess = self.log.len() - MAX_LOG_LINES;
-            self.log.drain(0..excess);
-        }
+        let event = self.feed_speed_impl(gate_id, speed_ms, Instant::now());
+        (event, self.state())
     }
 
     /// 计算 p_前 = m₁v₁ + m₂v₂, p_后 = m₁v₁' + m₂v₂' 及误差
@@ -463,6 +346,94 @@ impl MomentumExperiment {
         };
 
         (ke_before, ke_after, elasticity)
+    }
+}
+
+// ── PairingExperiment trait 实现 ─────────────────────────────────────────
+
+impl PairingExperiment for MomentumExperiment {
+    type PairedEvent = PairingEvent;
+
+    fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    fn pending_info(&self, gate: u8) -> Option<(Instant, f64)> {
+        let g = gate as usize;
+        match self.pending[g] {
+            (Some(ts), Some(speed)) => Some((ts, speed)),
+            _ => None,
+        }
+    }
+
+    fn set_pending_info(&mut self, gate: u8, value: Option<(Instant, f64)>) {
+        let g = gate as usize;
+        self.pending[g] = match value {
+            Some((ts, speed)) => (Some(ts), Some(speed)),
+            None => (None, None),
+        };
+    }
+
+    fn log_messages_mut(&mut self) -> &mut Vec<String> {
+        &mut self.log
+    }
+
+    fn gate_pair_count(&self, gate: u8) -> u8 {
+        self.gate_pair_count[gate as usize]
+    }
+
+    fn set_gate_pair_count(&mut self, gate: u8, count: u8) {
+        self.gate_pair_count[gate as usize] = count;
+    }
+
+    fn max_pairs_per_gate(&self, _gate: u8) -> u8 {
+        2
+    }
+
+    fn gate_slider_label(&self, gate: u8) -> &'static str {
+        if gate == 0 { "m₁" } else { "m₂" }
+    }
+
+    fn on_paired(
+        &mut self,
+        gate_id: u8,
+        avg_speed: f64,
+        raw: [f64; 2],
+    ) -> Option<PairingEvent> {
+        let count = self.gate_pair_count(gate_id);
+        let which = match (gate_id, count) {
+            (0, 0) => SpeedSlot::V1,
+            (0, 1) => SpeedSlot::V1P,
+            (1, 0) => SpeedSlot::V2,
+            (1, 1) => SpeedSlot::V2P,
+            _ => return None,
+        };
+        match which {
+            SpeedSlot::V1 => self.v1 = Some(avg_speed),
+            SpeedSlot::V1P => self.v1p = Some(avg_speed),
+            SpeedSlot::V2 => self.v2 = Some(avg_speed),
+            SpeedSlot::V2P => self.v2p = Some(avg_speed),
+        }
+        self.add_log(format!(
+            "✓ {} = {:.3} m/s  (α: {:.3}, β: {:.3})",
+            which.label(),
+            avg_speed,
+            raw[0],
+            raw[1],
+        ));
+        Some(PairingEvent {
+            gate: gate_id,
+            avg_speed,
+            raw,
+            which,
+        })
+    }
+
+    fn check_complete(&mut self) {
+        if self.v1.is_some() && self.v1p.is_some() && self.v2.is_some() && self.v2p.is_some() {
+            self.phase = Phase::Complete;
+            self.add_log("★ 动量守恒数据采集完成！".into());
+        }
     }
 }
 

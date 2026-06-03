@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>LightGate</title>
 <link rel="stylesheet" href="/static/style.css">
+<script src="/static/lightgate-common.js"></script>
 </head>
 <body>
 <main class="container">
@@ -52,7 +53,7 @@
   <div class="control-row">
     <span class="row-label">设备</span>
     <a href="/calibrate">校准</a>
-    <button onclick="queryESP32()">查询设备</button>
+    <button id="btn-query-esp32">查询设备</button>
   </div>
   <div class="control-row">
     <span class="row-label">实验</span>

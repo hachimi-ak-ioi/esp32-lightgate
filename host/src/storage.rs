@@ -5,6 +5,10 @@ use std::path::Path;
 
 use crate::calibration::{CalibrationPoint, FitResult};
 
+/// Global lock to serialise tests that mutate the filesystem/current directory.
+#[cfg(test)]
+pub static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 const CALIBRATION_FILE: &str = "data/calibration.json";
 const CALIBRATION_BAK: &str = "data/calibration.json.bak";
 const RUNS_DIR: &str = "data/runs";
@@ -220,11 +224,7 @@ pub fn delete_run(filename: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use std::path::PathBuf;
-
-    /// Global lock to serialise tests that mutate the filesystem.
-    static FS_LOCK: Mutex<()> = Mutex::new(());
 
     /// Test helper: create a temp directory, chdir into it, restore on drop.
     struct TempDir {
@@ -235,7 +235,7 @@ mod tests {
 
     impl TempDir {
         fn new() -> Self {
-            let guard = FS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let old_cwd = std::env::current_dir().expect("current_dir");
             let ts = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

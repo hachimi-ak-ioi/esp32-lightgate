@@ -10,19 +10,9 @@
 //! Gate1 → 滑块 m₂ (v₂)
 //! 动量守恒验证: m₁v₁ + m₂v₂ ≈ 0
 
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-/// 同一门连续两次遮光视为同一滑块通过的最大时间间隔
-const PAIR_WINDOW: Duration = Duration::from_millis(500);
-/// 事件日志最大行数
-const MAX_LOG_LINES: usize = 200;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Phase {
-    Idle,
-    Running,
-    Complete,
-}
+use crate::experiment::{Phase, PairingExperiment};
 
 #[derive(Clone)]
 pub struct ExplosionState {
@@ -205,83 +195,8 @@ impl ExplosionExperiment {
     /// 配对逻辑与动量实验相同：两遮光条在 500ms 内到达则配对取平均。
     /// 每门最多 1 对。
     pub fn feed_speed(&mut self, gate_id: u8, speed_ms: f64) -> (bool, ExplosionState) {
-        if self.phase != Phase::Running {
-            return (false, self.state());
-        }
-        if gate_id > 1 || !speed_ms.is_finite() || speed_ms <= 0.0 {
-            return (false, self.state());
-        }
-
-        let g = gate_id as usize;
-        let now = Instant::now();
-
-        let paired = if let (Some(pending_time), Some(pending_speed)) = self.pending[g] {
-            let elapsed = now
-                .checked_duration_since(pending_time)
-                .unwrap_or(Duration::ZERO);
-            if elapsed <= PAIR_WINDOW && pending_speed > 0.0 {
-                let avg = (pending_speed + speed_ms) / 2.0;
-
-                if self.gate_pair_count[g] >= 1 {
-                    self.pending[g] = (None, None);
-                    self.add_log(format!("Gate{} 额外配对忽略", gate_id));
-                    return (false, self.state());
-                }
-
-                match g {
-                    0 => self.v1 = Some(avg),
-                    1 => self.v2 = Some(avg),
-                    _ => unreachable!(),
-                }
-                self.gate_pair_count[g] += 1;
-                self.pending[g] = (None, None);
-
-                let label = if g == 0 { "v₁" } else { "v₂" };
-                self.add_log(format!(
-                    "{} = {:.3} m/s  (α: {:.3}, β: {:.3})",
-                    label, avg, pending_speed, speed_ms,
-                ));
-
-                if self.v1.is_some() && self.v2.is_some() {
-                    self.phase = Phase::Complete;
-                    self.add_log("爆炸分离数据采集完成！".into());
-                }
-
-                true
-            } else {
-                self.add_log(format!(
-                    "Gate{} 配对超时 (间隔 {:.0}ms)，丢弃旧值 {:.3}",
-                    gate_id,
-                    elapsed.as_millis(),
-                    pending_speed,
-                ));
-                false
-            }
-        } else {
-            false
-        };
-
-        if !paired {
-            let slider = if gate_id == 0 { "m₁" } else { "m₂" };
-            self.add_log(format!(
-                "← 收到 {} → Gate{}: {:.3} m/s",
-                slider, gate_id, speed_ms
-            ));
-            self.pending[g] = (Some(now), Some(speed_ms));
-        }
-
+        let paired = self.feed_speed_impl(gate_id, speed_ms, Instant::now()).is_some();
         (paired, self.state())
-    }
-
-    // ── 内部 ─────────────────────────────────────────────────────────
-
-    fn add_log(&mut self, text: String) {
-        let ts = chrono::Local::now().format("%H:%M:%S").to_string();
-        self.log.push(format!("{} {}", ts, text));
-        if self.log.len() > MAX_LOG_LINES {
-            let excess = self.log.len() - MAX_LOG_LINES;
-            self.log.drain(0..excess);
-        }
     }
 
     /// 计算所有物理量：
@@ -354,6 +269,78 @@ impl ExplosionExperiment {
             mass_ratio,
             ratio_error_pct,
         )
+    }
+}
+
+// ── PairingExperiment trait 实现 ─────────────────────────────────────────
+
+impl PairingExperiment for ExplosionExperiment {
+    type PairedEvent = bool;
+
+    fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    fn pending_info(&self, gate: u8) -> Option<(Instant, f64)> {
+        let g = gate as usize;
+        match self.pending[g] {
+            (Some(ts), Some(speed)) => Some((ts, speed)),
+            _ => None,
+        }
+    }
+
+    fn set_pending_info(&mut self, gate: u8, value: Option<(Instant, f64)>) {
+        let g = gate as usize;
+        self.pending[g] = match value {
+            Some((ts, speed)) => (Some(ts), Some(speed)),
+            None => (None, None),
+        };
+    }
+
+    fn log_messages_mut(&mut self) -> &mut Vec<String> {
+        &mut self.log
+    }
+
+    fn gate_pair_count(&self, gate: u8) -> u8 {
+        self.gate_pair_count[gate as usize]
+    }
+
+    fn set_gate_pair_count(&mut self, gate: u8, count: u8) {
+        self.gate_pair_count[gate as usize] = count;
+    }
+
+    fn max_pairs_per_gate(&self, _gate: u8) -> u8 {
+        1
+    }
+
+    fn gate_slider_label(&self, gate: u8) -> &'static str {
+        if gate == 0 { "m₁" } else { "m₂" }
+    }
+
+    fn on_paired(
+        &mut self,
+        gate_id: u8,
+        avg_speed: f64,
+        raw: [f64; 2],
+    ) -> Option<bool> {
+        match gate_id {
+            0 => self.v1 = Some(avg_speed),
+            1 => self.v2 = Some(avg_speed),
+            _ => return None,
+        }
+        let label = if gate_id == 0 { "v₁" } else { "v₂" };
+        self.add_log(format!(
+            "{} = {:.3} m/s  (α: {:.3}, β: {:.3})",
+            label, avg_speed, raw[0], raw[1],
+        ));
+        Some(true)
+    }
+
+    fn check_complete(&mut self) {
+        if self.v1.is_some() && self.v2.is_some() {
+            self.phase = Phase::Complete;
+            self.add_log("爆炸分离数据采集完成！".into());
+        }
     }
 }
 

@@ -7,6 +7,7 @@
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
 <script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<script src="/static/lightgate-common.js"></script>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
@@ -23,8 +24,8 @@
   <div class="card" id="step-gate">
     <h2>选择门</h2>
     <div class="btn-group">
-      <button class="btn btn-lg" onclick="selectGate(0)">Gate 0 (A)</button>
-      <button class="btn btn-lg" onclick="selectGate(1)">Gate 1 (B)</button>
+      <button class="btn btn-lg" id="btn-gate-0">Gate 0 (A)</button>
+      <button class="btn btn-lg" id="btn-gate-1">Gate 1 (B)</button>
     </div>
   </div>
 
@@ -36,7 +37,7 @@
         <label for="h-input">高度 h (mm)</label>
         <input type="number" id="h-input" value="200" min="50" max="2000" step="10">
       </div>
-      <button class="btn btn-ok" id="btn-ready" onclick="readySample()">就绪 — 等待落体</button>
+      <button class="btn btn-ok" id="btn-ready">就绪 — 等待落体</button>
     </div>
 
     <div id="live-sample" class="sample-preview" style="display:none">
@@ -47,8 +48,8 @@
         <div><span class="label">偏差</span> <span id="sv-deviation">--</span></div>
       </div>
       <div class="btn-group">
-        <button class="btn btn-ok" onclick="confirmSample()">确认</button>
-        <button class="btn" onclick="discardSample()">丢弃</button>
+        <button class="btn btn-ok" id="btn-confirm">确认</button>
+        <button class="btn" id="btn-discard">丢弃</button>
       </div>
     </div>
 
@@ -67,7 +68,7 @@
       <tbody id="points-body"></tbody>
     </table>
 
-    <button class="btn btn-primary" id="btn-fit" onclick="runFit()" disabled>
+    <button class="btn btn-primary" id="btn-fit" disabled>
       拟合 (&ge;2 点)
     </button>
   </div>
@@ -97,9 +98,9 @@
       <canvas id="fit-chart"></canvas>
     </div>
     <div class="btn-group">
-      <button class="btn btn-ok" onclick="pushToESP32()">推送至设备</button>
-      <button class="btn" onclick="saveLocal()">保存</button>
-      <button class="btn" onclick="exportRun()">导出</button>
+      <button class="btn btn-ok" id="btn-push">推送至设备</button>
+      <button class="btn" id="btn-save">保存</button>
+      <button class="btn" id="btn-export">导出</button>
     </div>
   </div>
 

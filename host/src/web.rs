@@ -261,6 +261,19 @@ async fn serve_static(filename: &str) -> impl IntoResponse {
 
 // ── HTTP API ────────────────────────────────────────────────────────────
 
+/// 就绪校准采样：设置指定门的下一次采集参数。
+///
+/// # JSON Body
+/// - `gate`: 门编号 (0 或 1)
+/// - `h_mm`: 下落高度 (mm, 正数)
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "msg": "Gate 0 ready at h=100mm"}
+/// ```
+///
+/// # Errors
+/// - 400: gate 超出范围或 h_mm 无效
 async fn api_ready_sample(
     state: State<Arc<AppState>>,
     Json(req): Json<ReadySampleReq>,
@@ -293,6 +306,18 @@ async fn api_ready_sample(
     )
 }
 
+/// 确认采集：将暂存的采样点提交到数据点列表。
+///
+/// # JSON Body
+/// 无。
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "count": 5}
+/// ```
+///
+/// # Errors
+/// - 400: 没有待确认的采样点
 async fn api_confirm(state: State<Arc<AppState>>) -> impl IntoResponse {
     let mut s = state.session.lock().await;
     if let Some(point) = s.pending_sample.take() {
@@ -312,6 +337,18 @@ async fn api_confirm(state: State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
+/// 丢弃采集：丢弃暂存的采样点或就绪状态。
+///
+/// # JSON Body
+/// 无。
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "count": 3}
+/// ```
+///
+/// # Errors
+/// - 400: 没有可丢弃的采样点
 async fn api_discard(state: State<Arc<AppState>>) -> impl IntoResponse {
     let mut s = state.session.lock().await;
     if s.pending_sample.is_some() || s.pending_h_mm.is_some() {
@@ -331,6 +368,18 @@ async fn api_discard(state: State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
+/// 执行拟合：根据当前数据点计算有效光缝宽度和偏移量。
+///
+/// # JSON Body
+/// 无。
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "l_eff_um": 10230.0, "tau_offset_ns": -150.0, "r_squared": 0.999, "residuals_us": [0.1, -0.1]}
+/// ```
+///
+/// # Errors
+/// - 400: 数据点少于 2 个，或拟合算法失败
 async fn api_fit(state: State<Arc<AppState>>) -> impl IntoResponse {
     // M3: 在锁内 clone points，释放锁后计算，避免持锁进行 f64 运算
     let raw = {
@@ -367,6 +416,18 @@ async fn api_fit(state: State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
+/// 推送校准：将拟合结果推送到 ESP32 指定门。
+///
+/// # JSON Body
+/// - `gate`: 目标门编号 (0 或 1)
+///
+/// # Returns (200 OK)
+/// - 成功: `{"ok": true, "msg": "Gate 0: L=10000um tau=0ns 已确认"}`
+/// - 超时: `{"ok": false, "code": "ACK_TIMEOUT", "msg": "..."}`
+///
+/// # Errors
+/// - 400: gate 无效或尚未执行拟合
+/// - 503: MQTT 连接已断开
 async fn api_push(
     state: State<Arc<AppState>>,
     Json(req): Json<PushReq>,
@@ -443,6 +504,19 @@ async fn api_push(
     )
 }
 
+/// 查询校准：从 ESP32 查询指定门的校准参数。
+///
+/// # JSON Body
+/// - `gate`: 可选，门编号 (不指定则查询所有门)
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "calibration": [{"gate": 0, "l_eff_um": 10000, "tau_offset_ns": 0}]}
+/// ```
+///
+/// # Errors
+/// - 503: MQTT 连接已断开
+/// - 超时时返回 `{"ok": false, "code": "ACK_TIMEOUT"}`
 async fn api_query(
     state: State<Arc<AppState>>,
     Json(req): Json<QueryReq>,
@@ -493,6 +567,19 @@ async fn api_query(
     }
 }
 
+/// 本地保存：将当前拟合结果、数据点和校准参数持久化到磁盘。
+///
+/// # JSON Body
+/// 无。
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "msg": "已保存 (run: 2026-06-03T12:00:00_gate0.json)"}
+/// ```
+///
+/// # Errors
+/// - 400: 尚未执行拟合
+/// - 500: 保存到磁盘失败
 async fn api_save_local(state: State<Arc<AppState>>) -> impl IntoResponse {
     // 克隆必要数据后在锁外做 I/O
     let cal_data = {
@@ -538,6 +625,19 @@ async fn api_save_local(state: State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
+/// 导出运行：将当前校准数据点保存为 JSON 运行文件。
+///
+/// # JSON Body
+/// 无。
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "msg": "run_2026-06-03_gate0.json"}
+/// ```
+///
+/// # Errors
+/// - 400: 尚未执行拟合
+/// - 500: 文件写入失败
 async fn api_export(state: State<Arc<AppState>>) -> impl IntoResponse {
     let saved = {
         let s = state.session.lock().await;
@@ -566,6 +666,18 @@ async fn api_export(state: State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
+/// 加载运行：从磁盘加载历史运行记录到当前校准会话。
+///
+/// # JSON Body
+/// - `path`: 运行记录文件名
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "gate": 0, "points": [...], "result": {...}}
+/// ```
+///
+/// # Errors
+/// - 404: 未找到指定运行记录
 async fn api_load_run(
     state: State<Arc<AppState>>,
     Json(req): Json<LoadRunReq>,
@@ -600,6 +712,19 @@ async fn api_load_run(
 
 // ── 动量守恒实验 API ────────────────────────────────────────────────────
 
+/// 启动动量守恒实验。
+///
+/// # JSON Body
+/// - `m1_g`: 滑块 1 质量 (克，正数)
+/// - `m2_g`: 滑块 2 质量 (克，正数)
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "momentum_state", "phase": "running", ...}}
+/// ```
+///
+/// # Errors
+/// - 400: 质量参数无效
 async fn api_momentum_start(
     state: State<Arc<AppState>>,
     Json(req): Json<MomentumStartReq>,
@@ -617,6 +742,15 @@ async fn api_momentum_start(
     )
 }
 
+/// 重置动量守恒实验到空闲状态。
+///
+/// # JSON Body
+/// 无。
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "momentum_state", "phase": "idle", ...}}
+/// ```
 async fn api_momentum_reset(state: State<Arc<AppState>>) -> impl IntoResponse {
     let mstate = state.momentum.lock().await.reset();
     (
@@ -625,6 +759,18 @@ async fn api_momentum_reset(state: State<Arc<AppState>>) -> impl IntoResponse {
     )
 }
 
+/// 切换动量实验指定速度槽位的方向符号。
+///
+/// # JSON Body
+/// - `which`: 速度槽位标识 ("v1", "v1p", "v2", "v2p")
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "momentum_state", ...}}
+/// ```
+///
+/// # Errors
+/// - 400: which 参数过长或无效
 async fn api_momentum_sign(
     state: State<Arc<AppState>>,
     Json(req): Json<MomentumSignReq>,
@@ -642,6 +788,19 @@ async fn api_momentum_sign(
     )
 }
 
+/// 手动设置动量实验指定槽位的速度值（用于手动输入场景）。
+///
+/// # JSON Body
+/// - `which`: 速度槽位标识 ("v1", "v1p", "v2", "v2p")
+/// - `speed_ms`: 速度值 (m/s, 正数)
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "momentum_state", ...}}
+/// ```
+///
+/// # Errors
+/// - 400: 参数无效
 async fn api_momentum_set_speed(
     state: State<Arc<AppState>>,
     Json(req): Json<MomentumSetSpeedReq>,
@@ -667,6 +826,19 @@ async fn api_momentum_set_speed(
 
 // ── 爆炸分离实验 API ────────────────────────────────────────────────────
 
+/// 启动爆炸分离实验。
+///
+/// # JSON Body
+/// - `m1_g`: 滑块 1 质量 (克，正数)
+/// - `m2_g`: 滑块 2 质量 (克，正数)
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "explosion_state", "phase": "running", ...}}
+/// ```
+///
+/// # Errors
+/// - 400: 质量参数无效
 async fn api_explosion_start(
     state: State<Arc<AppState>>,
     Json(req): Json<ExplosionStartReq>,
@@ -684,6 +856,15 @@ async fn api_explosion_start(
     )
 }
 
+/// 重置爆炸分离实验到空闲状态。
+///
+/// # JSON Body
+/// 无。
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "explosion_state", "phase": "idle", ...}}
+/// ```
 async fn api_explosion_reset(state: State<Arc<AppState>>) -> impl IntoResponse {
     let estate = state.explosion.lock().await.reset();
     (
@@ -692,6 +873,18 @@ async fn api_explosion_reset(state: State<Arc<AppState>>) -> impl IntoResponse {
     )
 }
 
+/// 切换爆炸分离实验指定速度槽位的方向符号。
+///
+/// # JSON Body
+/// - `which`: 速度槽位标识
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "explosion_state", ...}}
+/// ```
+///
+/// # Errors
+/// - 400: which 参数过长或无效
 async fn api_explosion_sign(
     state: State<Arc<AppState>>,
     Json(req): Json<ExplosionSignReq>,
@@ -709,6 +902,19 @@ async fn api_explosion_sign(
     )
 }
 
+/// 手动设置爆炸分离实验指定槽位的速度值。
+///
+/// # JSON Body
+/// - `which`: 速度槽位标识
+/// - `speed_ms`: 速度值 (m/s, 正数)
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "explosion_state", ...}}
+/// ```
+///
+/// # Errors
+/// - 400: 参数无效
 async fn api_explosion_set_speed(
     state: State<Arc<AppState>>,
     Json(req): Json<ExplosionSetSpeedReq>,
@@ -734,6 +940,19 @@ async fn api_explosion_set_speed(
 
 // ── 完全非弹性碰撞实验 API ──────────────────────────────────────────────
 
+/// 启动完全非弹性碰撞实验。
+///
+/// # JSON Body
+/// - `m1_g`: 滑块 1 质量 (克，正数)
+/// - `m2_g`: 滑块 2 质量 (克，正数)
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "inelastic_state", "phase": "running", ...}}
+/// ```
+///
+/// # Errors
+/// - 400: 质量参数无效
 async fn api_inelastic_start(
     state: State<Arc<AppState>>,
     Json(req): Json<InelasticStartReq>,
@@ -751,6 +970,15 @@ async fn api_inelastic_start(
     )
 }
 
+/// 重置完全非弹性碰撞实验到空闲状态。
+///
+/// # JSON Body
+/// 无。
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "inelastic_state", "phase": "idle", ...}}
+/// ```
 async fn api_inelastic_reset(state: State<Arc<AppState>>) -> impl IntoResponse {
     let istate = state.inelastic.lock().await.reset();
     (
@@ -759,6 +987,18 @@ async fn api_inelastic_reset(state: State<Arc<AppState>>) -> impl IntoResponse {
     )
 }
 
+/// 切换完全非弹性碰撞实验指定速度槽位的方向符号。
+///
+/// # JSON Body
+/// - `which`: 速度槽位标识
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "inelastic_state", ...}}
+/// ```
+///
+/// # Errors
+/// - 400: which 参数过长或无效
 async fn api_inelastic_sign(
     state: State<Arc<AppState>>,
     Json(req): Json<InelasticSignReq>,
@@ -776,6 +1016,19 @@ async fn api_inelastic_sign(
     )
 }
 
+/// 手动设置完全非弹性碰撞实验指定槽位的速度值。
+///
+/// # JSON Body
+/// - `which`: 速度槽位标识
+/// - `speed_ms`: 速度值 (m/s, 正数)
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "inelastic_state", ...}}
+/// ```
+///
+/// # Errors
+/// - 400: 参数无效
 async fn api_inelastic_set_speed(
     state: State<Arc<AppState>>,
     Json(req): Json<InelasticSetSpeedReq>,
@@ -801,6 +1054,18 @@ async fn api_inelastic_set_speed(
 
 // ── 阻尼衰减实验 API ──────────────────────────────────────────────────────
 
+/// 启动阻尼衰减实验。
+///
+/// # JSON Body
+/// - `m1_g`: 滑块质量 (克，正数)
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "damping_state", "phase": "running", ...}}
+/// ```
+///
+/// # Errors
+/// - 400: 质量参数无效
 async fn api_damping_start(
     state: State<Arc<AppState>>,
     Json(req): Json<DampingStartReq>,
@@ -827,6 +1092,18 @@ async fn api_damping_start(
     }
 }
 
+/// 停止阻尼衰减实验的数据采集。
+///
+/// # JSON Body
+/// 无。
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "damping_state", ...}}
+/// ```
+///
+/// # Errors
+/// - 400: 实验未在运行
 async fn api_damping_stop(state: State<Arc<AppState>>) -> impl IntoResponse {
     let mut exp = state.damping.lock().await;
     match exp.stop() {
@@ -844,6 +1121,15 @@ async fn api_damping_stop(state: State<Arc<AppState>>) -> impl IntoResponse {
     }
 }
 
+/// 重置阻尼衰减实验到空闲状态。
+///
+/// # JSON Body
+/// 无。
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "damping_state", "phase": "idle", ...}}
+/// ```
 async fn api_damping_reset(state: State<Arc<AppState>>) -> impl IntoResponse {
     let mut guard = state.damping.lock().await;
     let dstate = guard.reset();
@@ -854,6 +1140,18 @@ async fn api_damping_reset(state: State<Arc<AppState>>) -> impl IntoResponse {
     )
 }
 
+/// 翻转阻尼衰减实验的振幅方向符号。
+///
+/// # JSON Body
+/// 无。
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "state": {"type": "damping_state", ...}}
+/// ```
+///
+/// # Errors
+/// - 400: 实验未在运行
 async fn api_damping_flip_sign(state: State<Arc<AppState>>) -> impl IntoResponse {
     let mut exp = state.damping.lock().await;
     match exp.flip_sign() {
@@ -873,11 +1171,30 @@ async fn api_damping_flip_sign(state: State<Arc<AppState>>) -> impl IntoResponse
 
 // ── REST API ────────────────────────────────────────────────────────────────
 
+/// 获取所有保存的运行记录列表。
+///
+/// GET /api/runs
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"runs": ["run1.json", "run2.json"]}
+/// ```
 async fn api_get_runs() -> impl IntoResponse {
     let runs = storage::list_runs();
     (StatusCode::OK, Json(serde_json::json!({"runs": runs})))
 }
 
+/// 获取指定运行记录的详细信息。
+///
+/// GET /api/runs/{id}
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"gate": 0, "data_points": [...], "result": {...}}
+/// ```
+///
+/// # Errors
+/// - 404: 未找到指定运行记录
 async fn api_get_run(
     Path(id): Path<String>,
 ) -> impl IntoResponse {
@@ -887,6 +1204,21 @@ async fn api_get_run(
     }
 }
 
+/// 创建新的运行记录（基于当前校准会话的拟合结果）。
+///
+/// POST /api/runs
+///
+/// # JSON Body
+/// 无。
+///
+/// # Returns (201 Created)
+/// ```json
+/// {"ok": true, "filename": "run_2026-06-03_gate0.json"}
+/// ```
+///
+/// # Errors
+/// - 400: 尚未执行拟合
+/// - 500: 保存失败
 async fn api_create_run(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
@@ -903,6 +1235,14 @@ async fn api_create_run(
     }
 }
 
+/// 获取当前保存的校准参数。
+///
+/// GET /api/calibration
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"version": 1, "gates": {"0": {"l_eff_um": 10000, "tau_offset_ns": 0}, ...}, "last_updated": "..."}
+/// ```
 async fn api_get_calibration(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
@@ -910,30 +1250,62 @@ async fn api_get_calibration(
     (StatusCode::OK, Json(serde_json::json!(s.saved)))
 }
 
+/// 更新校准参数并持久化到磁盘。
+///
+/// POST /api/calibration
+///
+/// # JSON Body
+/// ```json
+/// {"gates": {"0": {"l_eff_um": 12345, "tau_offset_ns": 50}}}
+/// ```
+///
+/// # Returns (200 OK)
+/// 返回更新后的完整校准对象。
+///
+/// # Errors
+/// - 500: 保存到磁盘失败
 async fn api_update_calibration(
     State(state): State<Arc<AppState>>,
     Json(req): Json<serde_json::Value>,
 ) -> impl IntoResponse {
-    let mut s = state.session.lock().await;
-    if let Some(gates) = req.get("gates").and_then(|v| v.as_object()) {
-        for (key, val) in gates {
-            if let (Ok(gate_id), Some(params)) = (key.parse::<u8>(), val.as_object()) {
-                if let (Some(l_eff), Some(tau)) = (
-                    params.get("l_eff_um").and_then(|v| v.as_i64()),
-                    params.get("tau_offset_ns").and_then(|v| v.as_i64()),
-                ) {
-                    s.saved.gates.insert(gate_id, storage::GateParams {
-                        l_eff_um: l_eff as i32,
-                        tau_offset_ns: tau as i32,
-                    });
+    // 在锁内修改并克隆数据，锁外执行 I/O，避免持锁时阻塞
+    let saved = {
+        let mut s = state.session.lock().await;
+        if let Some(gates) = req.get("gates").and_then(|v| v.as_object()) {
+            for (key, val) in gates {
+                if let (Ok(gate_id), Some(params)) = (key.parse::<u8>(), val.as_object()) {
+                    if let (Some(l_eff), Some(tau)) = (
+                        params.get("l_eff_um").and_then(|v| v.as_i64()),
+                        params.get("tau_offset_ns").and_then(|v| v.as_i64()),
+                    ) {
+                        s.saved.gates.insert(gate_id, storage::GateParams {
+                            l_eff_um: l_eff as i32,
+                            tau_offset_ns: tau as i32,
+                        });
+                    }
                 }
             }
         }
+        s.saved.clone()
+    };
+
+    match storage::save(&saved) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!(saved))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": format!("保存校准失败: {e}")})),
+        ),
     }
-    let _ = storage::save(&s.saved);
-    (StatusCode::OK, Json(serde_json::json!(s.saved)))
 }
 
+/// 获取系统状态概览。
+///
+/// GET /api/status
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "runs_count": 5, "points_count": 12, "dropped_events": 0}
+/// ```
 async fn api_get_status(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
@@ -952,6 +1324,68 @@ async fn api_get_status(
 
 // ── WebSocket（仅推送，server → client） ────────────────────────────────
 
+/// WebSocket 消息格式文档
+///
+/// 所有消息均为 JSON 文本帧，以下为完整消息类型列表：
+///
+/// ### 1. `init` (连接时 server → client, 仅一次)
+/// ```json
+/// {
+///   "type": "init",
+///   "saved_calibration": { "version": 1, "gates": {...}, "last_updated": "..." },
+///   "esp32_cal": { "0": { "l_eff_um": 10000, "tau_offset_ns": 0 }, "1": {...} },
+///   "runs": ["run1.json", ...]
+/// }
+/// ```
+///
+/// ### 2. `live_speed` (实时速度)
+/// ```json
+/// { "type": "live_speed", "gate": 0, "speed_ms": 1.234, "dt_us": 500 }
+/// ```
+///
+/// ### 3. `temp` (温度)
+/// ```json
+/// { "type": "temp", "c": 25.5 }
+/// ```
+///
+/// ### 4. `rh` (湿度)
+/// ```json
+/// { "type": "rh", "pct": 60.0 }
+/// ```
+///
+/// ### 5. `esp32_ack` (ESP32 校准确认)
+/// ```json
+/// { "type": "esp32_ack", "gate": 0, "l_eff_um": 10000, "tau_offset_ns": 0 }
+/// ```
+///
+/// ### 6. `sample_captured` (校准样本捕获)
+/// ```json
+/// { "type": "sample_captured", "h_mm": 100.0, "v_meas_ms": 1.234, "v_true_ms": 1.401, "dt_us": 500, "count": 3 }
+/// ```
+///
+/// ### 7. `momentum_state` (动量守恒实验状态)
+/// ```json
+/// { "type": "momentum_state", "phase": "idle|running|complete", "m1_kg": 0.15, "m2_kg": 0.15, ... }
+/// ```
+///
+/// ### 8. `explosion_state` (爆炸分离实验状态)
+/// ```json
+/// { "type": "explosion_state", "phase": "idle|running|complete", ... }
+/// ```
+///
+/// ### 9. `inelastic_state` (完全非弹性碰撞实验状态)
+/// ```json
+/// { "type": "inelastic_state", "phase": "idle|running|complete", ... }
+/// ```
+///
+/// ### 10. `damping_state` (阻尼衰减实验状态)
+/// ```json
+/// { "type": "damping_state", "phase": "idle|running|complete", ... }
+/// ```
+///
+/// ### 11. 心跳
+/// - Client → Server: `{ "type": "ping" }`
+/// - Server → Client: 自动回复 WebSocket Ping 帧的 Pong
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<Arc<AppState>>,
@@ -1190,9 +1624,6 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    /// Global mutex to serialize tests that read/write CWD-relative paths.
-    static CWD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// Guard that changes CWD to a temp dir and restores it on drop (even panic).
     struct TempCwdGuard {
         orig: std::path::PathBuf,
@@ -1244,7 +1675,7 @@ mod tests {
     /// Lock CWD_LOCK recovering from poison (ignore poison, the guard
     /// above ensures CWD is restored even on panic).
     fn lock_cwd() -> std::sync::MutexGuard<'static, ()> {
-        CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        storage::CWD_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     // ── Test helpers ──
@@ -1266,6 +1697,31 @@ mod tests {
         let (cmd_tx, _) = mpsc::channel(32);
         let app = router(event_tx.clone(), cmd_tx.clone());
         (app, event_tx, cmd_tx)
+    }
+
+    /// Build a router + event_tx + shared Arc<AppState> for WS lifecycle tests.
+    fn test_router_with_state(
+    ) -> (
+        Router,
+        Arc<AppState>,
+        broadcast::Sender<MqttEvent>,
+    ) {
+        let (event_tx, _) = broadcast::channel(32);
+        let (cmd_tx, _) = mpsc::channel(32);
+        let state = Arc::new(AppState {
+            mqtt_events: event_tx.clone(),
+            cmd_tx,
+            session: Mutex::new(CalSession::new()),
+            has_pending: AtomicBool::new(false),
+            momentum: Mutex::new(crate::momentum::MomentumExperiment::new()),
+            explosion: Mutex::new(crate::explosion::ExplosionExperiment::new()),
+            inelastic: Mutex::new(crate::inelastic::InelasticExperiment::new()),
+            damping: Mutex::new(crate::damping::DampingExperiment::new()),
+        });
+        let app = Router::new()
+            .route("/ws", get(ws_handler))
+            .with_state(state.clone());
+        (app, state, event_tx)
     }
 
     async fn body_json(response: axum::response::Response) -> serde_json::Value {
@@ -1781,5 +2237,177 @@ mod tests {
 
         // No assertion beyond "no panic on the server" — if the
         // axum::serve future didn't panic, the disconnect was handled.
+    }
+
+    // ── WebSocket: momentum experiment lifecycle via MQTT events ──
+
+    /// Helper: read exactly `n` WS Text messages, parse as JSON, return them.
+    async fn read_n_ws_text(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        n: usize,
+    ) -> Vec<serde_json::Value> {
+        let mut result = Vec::with_capacity(n);
+        for _ in 0..n {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(3), ws.next())
+                .await
+                .expect("timeout waiting for WS message")
+                .expect("WS stream ended")
+                .expect("WS error");
+            match msg {
+                tokio_tungstenite::tungstenite::Message::Text(text) => {
+                    result.push(serde_json::from_str(&text).expect("WS message must be valid JSON"));
+                }
+                other => panic!("expected Text message, got: {:?}", other),
+            }
+        }
+        result
+    }
+
+    /// Helper: feed a speed event via MQTT and consume the resulting 5 WS messages.
+    /// Returns the first `momentum_state` message found in the batch.
+    async fn feed_speed_and_get_momentum_state(
+        ws: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        event_tx: &broadcast::Sender<MqttEvent>,
+        gate_id: u8,
+        speed_ms: f64,
+    ) -> serde_json::Value {
+        event_tx
+            .send(MqttEvent::Speed { gate_id, speed_ms, dt_us: 500 })
+            .expect("MQTT send should succeed");
+
+        // Each speed event generates 5 WS messages:
+        //   1. momentum_state
+        //   2. explosion_state
+        //   3. inelastic_state
+        //   4. damping_state
+        //   5. live_speed (from mqtt_event_to_json)
+        let msgs = read_n_ws_text(ws, 5).await;
+
+        // Find the momentum_state message
+        for msg in &msgs {
+            if msg.get("type").and_then(|t| t.as_str()) == Some("momentum_state") {
+                return msg.clone();
+            }
+        }
+        panic!("no momentum_state found among {len} messages: {msgs:#?}", len = msgs.len());
+    }
+
+    #[tokio::test]
+    async fn test_ws_momentum_start_speed_running() {
+        let _guard = lock_cwd();
+        let _cwd = TempCwdGuard::new();
+
+        let (app, state, event_tx) = test_router_with_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let url = format!("ws://{}/ws", addr);
+        let (mut ws_stream, _) =
+            tokio_tungstenite::connect_async(&url)
+                .await
+                .expect("WS connect should succeed");
+
+        // Drain init message
+        let _init = read_n_ws_text(&mut ws_stream, 1).await;
+
+        // (a) Start momentum experiment -> verify Running phase
+        {
+            let mstate = state.momentum.lock().await.start(150.0, 150.0);
+            assert_eq!(mstate.phase, crate::experiment::Phase::Running);
+        }
+
+        // Feed gate 0, event 1 (no pair yet, stored as pending)
+        // The momentum_state should show phase=running and v1=None
+        let mstate = feed_speed_and_get_momentum_state(&mut ws_stream, &event_tx, 0, 1.0).await;
+        assert_eq!(mstate["phase"], "running");
+        assert_eq!(mstate["v1"], serde_json::Value::Null);
+
+        // Feed gate 0, event 2 (pairs, fills V1)
+        let mstate = feed_speed_and_get_momentum_state(&mut ws_stream, &event_tx, 0, 1.0).await;
+        assert_eq!(mstate["phase"], "running");
+        assert!(
+            (mstate["v1"].as_f64().unwrap() - 1.0).abs() < 0.01,
+            "expected v1 ≈ 1.0, got {:?}",
+            mstate["v1"]
+        );
+
+        let _ = ws_stream.close(None).await;
+    }
+
+    #[tokio::test]
+    async fn test_ws_momentum_complete_reset() {
+        let _guard = lock_cwd();
+        let _cwd = TempCwdGuard::new();
+
+        let (app, state, event_tx) = test_router_with_state();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let url = format!("ws://{}/ws", addr);
+        let (mut ws_stream, _) =
+            tokio_tungstenite::connect_async(&url)
+                .await
+                .expect("WS connect should succeed");
+
+        // Drain init
+        let _init = read_n_ws_text(&mut ws_stream, 1).await;
+
+        // Start experiment
+        {
+            state.momentum.lock().await.start(150.0, 150.0);
+        }
+
+        // (b) Feed 8 events to fill all 4 slots (2 per gate, 2 per slot)
+        // Gate 0: V1
+        let _ = feed_speed_and_get_momentum_state(&mut ws_stream, &event_tx, 0, 1.0).await; // pending
+        let _ = feed_speed_and_get_momentum_state(&mut ws_stream, &event_tx, 0, 1.0).await; // v1 = 1.0
+        // Gate 0: V1P
+        let _ = feed_speed_and_get_momentum_state(&mut ws_stream, &event_tx, 0, 2.0).await; // pending
+        let _ = feed_speed_and_get_momentum_state(&mut ws_stream, &event_tx, 0, 2.0).await; // v1p = 2.0
+        // Gate 1: V2
+        let _ = feed_speed_and_get_momentum_state(&mut ws_stream, &event_tx, 1, 1.5).await; // pending
+        let _ = feed_speed_and_get_momentum_state(&mut ws_stream, &event_tx, 1, 1.5).await; // v2 = 1.5
+        // Gate 1: V2P
+        let _ = feed_speed_and_get_momentum_state(&mut ws_stream, &event_tx, 1, 2.5).await; // pending
+        let mstate = feed_speed_and_get_momentum_state(&mut ws_stream, &event_tx, 1, 2.5).await; // v2p = 2.5 -> Complete!
+
+        // Verify phase is Complete
+        assert_eq!(
+            mstate["phase"], "complete",
+            "expected complete phase after all slots filled, got {:?}",
+            mstate["phase"]
+        );
+
+        // (c) Reset experiment via state -> verify Idle
+        {
+            state.momentum.lock().await.reset();
+        }
+
+        // Reset is done via direct state access, no WS message is sent.
+        // Verify by checking state directly.
+        let mstate_direct = state.momentum.lock().await.state();
+        assert_eq!(mstate_direct.phase, crate::experiment::Phase::Idle);
+
+        let _ = ws_stream.close(None).await;
     }
 }

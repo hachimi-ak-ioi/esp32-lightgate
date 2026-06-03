@@ -1,62 +1,5 @@
 // LightGate — explosion (string-cut) experiment
 
-const wsProto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-const wsUrl = `${wsProto}//${location.host}/ws`;
-
-let ws = null;
-let reconnectTimer = null;
-let reconnectAttempts = 0;
-const MAX_RECONNECT_DELAY = 30000;
-
-function connectWS() {
-  if (ws && ws.readyState === WebSocket.OPEN) return;
-  ws = new WebSocket(wsUrl);
-  ws.onopen = () => { reconnectAttempts = 0; setMqttStatus('connected'); };
-  ws.onclose = () => {
-    setMqttStatus('disconnected');
-    if (reconnectTimer) clearTimeout(reconnectTimer);
-    const delay = Math.min(1000 * Math.pow(2, reconnectAttempts), MAX_RECONNECT_DELAY);
-    reconnectAttempts++;
-    reconnectTimer = setTimeout(connectWS, delay);
-  };
-  ws.onerror = () => {};
-  ws.onmessage = (e) => {
-    try { handleMessage(JSON.parse(e.data)); }
-    catch (_) {}
-  };
-}
-
-function cleanupWS() {
-  if (reconnectTimer) clearTimeout(reconnectTimer);
-  if (ws) { ws.onclose = null; ws.close(); ws = null; }
-}
-
-function api(path, body) {
-  return fetch(path, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: body ? JSON.stringify(body) : undefined,
-  }).then(async r => {
-    if (!r.ok) {
-      const text = await r.text().catch(() => '');
-      let msg;
-      try { msg = JSON.parse(text).msg || r.statusText; } catch (_) { msg = text || r.statusText; }
-      throw new Error(msg);
-    }
-    return r.json();
-  }).catch(e => ({ ok: false, msg: String(e.message || e) }));
-}
-
-let feedbackTimeout = null;
-function setFeedback(text, isError) {
-  const fb = document.getElementById('feedback');
-  if (!fb) return;
-  fb.textContent = text;
-  fb.style.color = isError ? 'var(--color-error)' : 'var(--fg-muted)';
-  if (feedbackTimeout) clearTimeout(feedbackTimeout);
-  feedbackTimeout = setTimeout(() => { fb.textContent = ''; }, 3000);
-}
-
 function handleMessage(msg) {
   if (!msg || typeof msg !== 'object' || !msg.type) return;
   if (msg.type === 'init') return;
@@ -100,29 +43,6 @@ function updateUI(s) {
 
   updateVerification(s);
   updateLog(s.log);
-}
-
-function updateSpeedSlot(which, val, sign) {
-  const valEl = document.getElementById(`val-${which}`);
-  const signBtn = document.getElementById(`sign-${which}`);
-  const row = document.getElementById(`row-${which}`);
-
-  if (valEl) {
-    if (val != null) {
-      valEl.textContent = (val * sign).toFixed(3);
-      valEl.style.color = 'var(--color-speed)';
-      valEl.classList.remove('muted');
-      row?.classList.add('filled');
-    } else {
-      valEl.textContent = '--';
-      valEl.style.color = '';
-      row?.classList.remove('filled');
-    }
-  }
-  if (signBtn) {
-    signBtn.textContent = (sign > 0) ? '+' : '−';
-    signBtn.className = `btn btn-sm sign-btn ${sign > 0 ? 'sign-pos' : 'sign-neg'}`;
-  }
 }
 
 function updateVerification(s) {
@@ -198,23 +118,6 @@ function updateVerification(s) {
   }
 }
 
-function updateLog(logLines) {
-  const container = document.getElementById('log-container');
-  if (!container) return;
-  if (!logLines || logLines.length === 0) {
-    container.innerHTML = '<div class="log-empty">--</div>';
-    return;
-  }
-  container.innerHTML = '';
-  for (const line of logLines) {
-    const div = document.createElement('div');
-    div.className = 'log-line';
-    div.textContent = line;
-    container.appendChild(div);
-  }
-  container.scrollTop = container.scrollHeight;
-}
-
 async function startExperiment() {
   const m1 = parseFloat(document.getElementById('m1-input').value);
   const m2 = parseFloat(document.getElementById('m2-input').value);
@@ -257,15 +160,6 @@ async function setOverride(which) {
   } else { setFeedback(r.msg || '失败', true); }
 }
 
-function setMqttStatus(status) {
-  const el = document.getElementById('mqtt-status');
-  if (!el) return;
-  el.className = 'status-dot';
-  if (status === 'connected') { el.classList.add('status-connected'); el.textContent = '已连接'; }
-  else if (status === 'disconnected') { el.classList.add('status-disconnected'); el.textContent = '断开'; }
-  else { el.classList.add('status-unknown'); el.textContent = '连接中'; }
-}
-
 // ── KaTeX ────────────────────────────────────────────────────────
 
 function renderStaticFormulas() {
@@ -300,6 +194,17 @@ function renderStaticFormulas() {
 
 window.addEventListener('DOMContentLoaded', () => {
   renderStaticFormulas();
+  setWsMessageHandler(handleMessage);
   connectWS();
+  document.getElementById('btn-start').addEventListener('click', startExperiment);
+  document.getElementById('btn-reset').addEventListener('click', resetExperiment);
+  document.querySelectorAll('[id^="sign-"]').forEach(btn => {
+    const which = btn.id.replace('sign-', '');
+    btn.addEventListener('click', () => toggleSign(which));
+  });
+  document.querySelectorAll('[id^="ovrbtn-"]').forEach(btn => {
+    const which = btn.id.replace('ovrbtn-', '');
+    btn.addEventListener('click', () => setOverride(which));
+  });
 });
 window.addEventListener('beforeunload', cleanupWS);
