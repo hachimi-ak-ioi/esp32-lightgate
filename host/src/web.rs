@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::time::timeout;
 
 use crate::calibration::{self, CalibrationPoint, FitResult};
+use crate::explosion::ExplosionExperiment;
 use crate::momentum::MomentumExperiment;
 use crate::mqtt::{MqttCommand, MqttEvent};
 use crate::storage::{self, SavedCalibration};
@@ -62,6 +63,8 @@ pub struct AppState {
     has_pending: AtomicBool,
     /// 动量守恒实验状态
     pub momentum: Mutex<MomentumExperiment>,
+    /// 爆炸分离实验状态
+    pub explosion: Mutex<ExplosionExperiment>,
 }
 
 // ── HTTP 请求体类型 ─────────────────────────────────────────────────────
@@ -104,6 +107,23 @@ pub struct MomentumSetSpeedReq {
     pub speed_ms: f64,
 }
 
+#[derive(Deserialize)]
+pub struct ExplosionStartReq {
+    pub m1_g: f64,
+    pub m2_g: f64,
+}
+
+#[derive(Deserialize)]
+pub struct ExplosionSignReq {
+    pub which: String,
+}
+
+#[derive(Deserialize)]
+pub struct ExplosionSetSpeedReq {
+    pub which: String,
+    pub speed_ms: f64,
+}
+
 // ── Router ──────────────────────────────────────────────────────────────
 
 pub fn router(event_tx: broadcast::Sender<MqttEvent>, cmd_tx: mpsc::Sender<MqttCommand>) -> Router {
@@ -113,12 +133,14 @@ pub fn router(event_tx: broadcast::Sender<MqttEvent>, cmd_tx: mpsc::Sender<MqttC
         session: Mutex::new(CalSession::new()),
         has_pending: AtomicBool::new(false),
         momentum: Mutex::new(MomentumExperiment::new()),
+        explosion: Mutex::new(ExplosionExperiment::new()),
     });
 
     Router::new()
         .route("/", get(index_handler))
         .route("/calibrate", get(calibrate_handler))
         .route("/momentum", get(momentum_handler))
+        .route("/explosion", get(explosion_handler))
         .route("/ws", get(ws_handler))
         // API — 校准
         .route("/api/cal/ready_sample", post(api_ready_sample))
@@ -135,6 +157,11 @@ pub fn router(event_tx: broadcast::Sender<MqttEvent>, cmd_tx: mpsc::Sender<MqttC
         .route("/api/momentum/reset", post(api_momentum_reset))
         .route("/api/momentum/sign", post(api_momentum_sign))
         .route("/api/momentum/set_speed", post(api_momentum_set_speed))
+        // API — 爆炸分离实验
+        .route("/api/explosion/start", post(api_explosion_start))
+        .route("/api/explosion/reset", post(api_explosion_reset))
+        .route("/api/explosion/sign", post(api_explosion_sign))
+        .route("/api/explosion/set_speed", post(api_explosion_set_speed))
         // REST API
         .route("/api/runs", get(api_get_runs).post(api_create_run))
         .route("/api/runs/{id}", get(api_get_run))
@@ -154,6 +181,9 @@ async fn calibrate_handler() -> impl IntoResponse {
 }
 async fn momentum_handler() -> impl IntoResponse {
     serve_static("momentum.html").await
+}
+async fn explosion_handler() -> impl IntoResponse {
+    serve_static("explosion.html").await
 }
 
 async fn serve_static(filename: &str) -> impl IntoResponse {
@@ -587,6 +617,73 @@ async fn api_momentum_set_speed(
     )
 }
 
+// ── 爆炸分离实验 API ────────────────────────────────────────────────────
+
+async fn api_explosion_start(
+    state: State<Arc<AppState>>,
+    Json(req): Json<ExplosionStartReq>,
+) -> impl IntoResponse {
+    if req.m1_g <= 0.0 || req.m2_g <= 0.0 || !req.m1_g.is_finite() || !req.m2_g.is_finite() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": "质量必须为正数"})),
+        );
+    }
+    let estate = state.explosion.lock().await.start(req.m1_g, req.m2_g);
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({"ok": true, "state": estate.to_json_value()})),
+    )
+}
+
+async fn api_explosion_reset(state: State<Arc<AppState>>) -> impl IntoResponse {
+    let estate = state.explosion.lock().await.reset();
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({"ok": true, "state": estate.to_json_value()})),
+    )
+}
+
+async fn api_explosion_sign(
+    state: State<Arc<AppState>>,
+    Json(req): Json<ExplosionSignReq>,
+) -> impl IntoResponse {
+    if req.which.len() > 16 {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": "which 参数过长"})),
+        );
+    }
+    let estate = state.explosion.lock().await.toggle_sign(&req.which);
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({"ok": true, "state": estate.to_json_value()})),
+    )
+}
+
+async fn api_explosion_set_speed(
+    state: State<Arc<AppState>>,
+    Json(req): Json<ExplosionSetSpeedReq>,
+) -> impl IntoResponse {
+    if !req.speed_ms.is_finite() || req.speed_ms <= 0.0 {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": "速度必须为正数"})),
+        );
+    }
+    if req.which.len() > 16 {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": "which 参数过长"})),
+        );
+    }
+    let estate = state.explosion.lock().await.set_speed(&req.which, req.speed_ms);
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({"ok": true, "state": estate.to_json_value()})),
+    )
+}
+
 // ── REST API ────────────────────────────────────────────────────────────────
 
 async fn api_get_runs() -> impl IntoResponse {
@@ -747,6 +844,14 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                                     }
                                     let momentum_json = mstate.to_json_value().to_string();
                                     let _ = ws_tx.send(Message::Text(momentum_json.into())).await;
+
+                                    // ── 爆炸分离实验：feed speed（独立于动量实验） ──
+                                    let (paired, estate) = state.explosion.lock().await.feed_speed(*gate_id, *speed_ms);
+                                    if paired {
+                                        tracing::info!("explosion pairing: gate={}", gate_id);
+                                    }
+                                    let explosion_json = estate.to_json_value().to_string();
+                                    let _ = ws_tx.send(Message::Text(explosion_json.into())).await;
                                 }
                             }
                             MqttEvent::CalibrationState { gate_id, l_eff_um, tau_offset_ns } => {
@@ -1080,6 +1185,7 @@ mod tests {
             }),
             has_pending: AtomicBool::new(false),
             momentum: Mutex::new(crate::momentum::MomentumExperiment::new()),
+            explosion: Mutex::new(crate::explosion::ExplosionExperiment::new()),
         });
 
         let app = Router::new()

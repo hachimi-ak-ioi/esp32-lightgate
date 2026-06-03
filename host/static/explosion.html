@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>爆炸分离 — LightGate</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<main class="container">
+  <header>
+    <h1>爆炸分离</h1>
+    <div class="status-bar">
+      <span id="mqtt-status" class="status-dot status-unknown">连接中</span>
+      <span id="phase-indicator" class="phase-badge phase-idle">未开始</span>
+      <a href="/" class="btn btn-sm">返回</a>
+    </div>
+  </header>
+
+  <div class="card">
+    <h2>配置</h2>
+    <div class="config-row">
+      <div class="form-group">
+        <label for="m1-input">m&#x2081; (g)</label>
+        <input type="number" id="m1-input" value="150" min="1" max="5000" step="1">
+      </div>
+      <div class="form-group">
+        <label for="m2-input">m&#x2082; (g)</label>
+        <input type="number" id="m2-input" value="150" min="1" max="5000" step="1">
+      </div>
+      <div class="config-btns">
+        <button class="btn btn-ok btn-lg" id="btn-start" onclick="startExperiment()">开始</button>
+        <button class="btn btn-lg" id="btn-reset" onclick="resetExperiment()" disabled>重置</button>
+      </div>
+      <span id="feedback" class="feedback"></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>速度 <span class="data-summary" id="data-summary">0/2</span></h2>
+    <div class="speed-panels">
+      <div>
+        <div class="slider-header">m&#x2081; <span class="slider-mass" id="mass-label-1">150g</span></div>
+        <div class="slider-gate">Gate 0</div>
+        <div class="speed-rows">
+          <div class="speed-row" id="row-v1">
+            <span class="speed-label">v&#x2081;</span>
+            <span class="speed-num muted" id="val-v1">--</span>
+            <span class="speed-label-unit">m/s</span>
+            <button class="btn btn-sm sign-btn sign-pos" id="sign-v1" onclick="toggleSign('v1')" disabled>+</button>
+            <input class="override-input" id="ovr-v1" type="number" step="0.001" min="0.001" placeholder="填">
+            <button class="btn btn-sm override-btn" id="ovrbtn-v1" onclick="setOverride('v1')" disabled>设</button>
+          </div>
+        </div>
+      </div>
+      <div>
+        <div class="slider-header">m&#x2082; <span class="slider-mass" id="mass-label-2">150g</span></div>
+        <div class="slider-gate">Gate 1</div>
+        <div class="speed-rows">
+          <div class="speed-row" id="row-v2">
+            <span class="speed-label">v&#x2082;</span>
+            <span class="speed-num muted" id="val-v2">--</span>
+            <span class="speed-label-unit">m/s</span>
+            <button class="btn btn-sm sign-btn sign-pos" id="sign-v2" onclick="toggleSign('v2')" disabled>+</button>
+            <input class="override-input" id="ovr-v2" type="number" step="0.001" min="0.001" placeholder="填">
+            <button class="btn btn-sm override-btn" id="ovrbtn-v2" onclick="setOverride('v2')" disabled>设</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>验证</h2>
+
+    <div class="phys-side" style="margin-bottom:16px; text-align:center;">
+      <div class="title">总动量 (期望 ≈ 0)</div>
+      <div class="eqn" id="eqn-p-total">...</div>
+      <div class="val" id="p-total">--</div>
+      <div class="unit">kg&middot;m/s</div>
+    </div>
+
+    <div class="elast-row" id="ratio-row" style="display:none">
+      <span class="elast-label" id="eqn-ratio-label">...</span>
+      <span class="elast-val" id="velocity-ratio">--</span>
+      <span class="elast-label">&nbsp;vs&nbsp;</span>
+      <span class="elast-val" id="mass-ratio">--</span>
+      <span class="elast-tag" id="ratio-tag">--</span>
+    </div>
+
+    <div class="phys-grid" style="margin-top:16px">
+      <div class="phys-side ke">
+        <div class="title">m&#x2081; 动能</div>
+        <div class="eqn" id="eqn-ke-m1">...</div>
+        <div class="val" id="ke-m1">--</div>
+        <div class="unit">J</div>
+      </div>
+      <div class="phys-side ke">
+        <div class="title">m&#x2082; 动能</div>
+        <div class="eqn" id="eqn-ke-m2">...</div>
+        <div class="val" id="ke-m2">--</div>
+        <div class="unit">J</div>
+      </div>
+    </div>
+
+    <div class="error-bars">
+      <div class="bar-row">
+        <span class="bar-label" id="bar-label-ke-m1"></span>
+        <div class="bar-track"><div class="bar-fill" id="bar-ke-m1"></div></div>
+        <span class="bar-val" id="bar-ke-m1-val"></span>
+      </div>
+      <div class="bar-row">
+        <span class="bar-label" id="bar-label-ke-m2"></span>
+        <div class="bar-track"><div class="bar-fill" id="bar-ke-m2"></div></div>
+        <span class="bar-val" id="bar-ke-m2-val"></span>
+      </div>
+    </div>
+  </div>
+
+  <div class="log-box" id="log-container">
+    <div class="log-empty">--</div>
+  </div>
+</main>
+<script src="/static/explosion.js"></script>
+</body>
+</html>
