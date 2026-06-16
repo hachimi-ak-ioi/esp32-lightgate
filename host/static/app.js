@@ -30,6 +30,15 @@ function handleMessage(msg) {
         cs.textContent = `G0 L=${l0} τ=${t0}  G1 L=${l1} τ=${t1}`;
       }
     }
+    // 用缓存的温湿度初始化仪表盘（MQTT retain 值）
+    if (msg.temp_c != null) {
+      const tempEl = document.getElementById('temp');
+      if (tempEl) tempEl.textContent = msg.temp_c.toFixed(1);
+    }
+    if (msg.rh_pct != null) {
+      const rhEl = document.getElementById('rh');
+      if (rhEl) rhEl.textContent = msg.rh_pct.toFixed(1);
+    }
     return;
   }
   if (msg.type === 'sample_captured') {
@@ -304,6 +313,33 @@ async function exportRun() {
   }
 }
 
+async function resetCalibration() {
+  if (!confirm('确定要重置所有校准参数吗？\n\n这将清除本地校准数据和 ESP32 上的 L_eff、τ 参数，恢复为默认值 (L=10mm, τ=0ns)。')) {
+    return;
+  }
+  setCalFeedback('正在重置...');
+  const r = await api('/api/cal/reset', {});
+  if (r.ok) {
+    setCalFeedback(r.msg || '已重置');
+    // 清除 UI 状态
+    points = [];
+    currentGate = null;
+    document.getElementById('point-count').textContent = '0';
+    document.getElementById('points-body').innerHTML = '';
+    document.getElementById('btn-fit').disabled = true;
+    document.getElementById('step-collect').style.display = 'none';
+    document.getElementById('step-results').style.display = 'none';
+    document.getElementById('step-gate').style.display = '';
+    document.getElementById('live-sample').style.display = 'none';
+    // 更新状态栏
+    document.getElementById('cal-status').textContent = 'L=10.00mm / τ=0ns';
+    // 重新加载历史
+    loadRunHistory();
+  } else {
+    setCalFeedback(r.msg || '重置失败', true);
+  }
+}
+
 function initFitChart() {
   // chart is initialized on demand in runFit
 }
@@ -401,5 +437,6 @@ window.addEventListener('DOMContentLoaded', () => {
   document.getElementById('btn-save')?.addEventListener('click', saveLocal);
   document.getElementById('btn-export')?.addEventListener('click', exportRun);
   document.getElementById('btn-query-esp32')?.addEventListener('click', queryESP32);
+  document.getElementById('btn-reset-cal')?.addEventListener('click', resetCalibration);
 });
 window.addEventListener('beforeunload', cleanupWS);

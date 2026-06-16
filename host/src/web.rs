@@ -19,6 +19,7 @@ use crate::damping::DampingExperiment;
 use crate::explosion::ExplosionExperiment;
 use crate::inelastic::InelasticExperiment;
 use crate::momentum::MomentumExperiment;
+use crate::pendulum::PendulumExperiment;
 use crate::mqtt::{DROPPED_EVENTS, MqttCommand, MqttEvent};
 use crate::storage::{self, SavedCalibration};
 
@@ -27,13 +28,10 @@ use crate::storage::{self, SavedCalibration};
 struct CalSession {
     active_gate: u8,
     points: Vec<CalibrationPoint>,
+    /// 每门缓存的原始 dt (dt_us, seq) — dt/state topic 到达时写入
     pending_h_mm: Option<f64>,
     /// 采集缓冲区：handle_sample_capture 暂存于此，confirm 提交，discard 丢弃
     pending_sample: Option<CalibrationPoint>,
-    /// 每门缓存的原始 dt (dt_us, seq) — dt/state topic 到达时写入
-    last_raw_dt: [(u64, u64); 2],
-    /// 每门独立单调递增序列号（per-gate），每个 ready_sample 自增
-    last_raw_seq: [u64; 2],
     last_fit: Option<FitResult>,
     saved: SavedCalibration,
     esp32_cal: [(i32, i32); 2],
@@ -46,8 +44,6 @@ impl CalSession {
             points: vec![],
             pending_h_mm: None,
             pending_sample: None,
-            last_raw_dt: [(0, 0), (0, 0)],
-            last_raw_seq: [0, 0],
             last_fit: None,
             saved: storage::load(),
             esp32_cal: [(10000, 0), (10000, 0)],
@@ -71,6 +67,11 @@ pub struct AppState {
     pub inelastic: Mutex<InelasticExperiment>,
     /// 阻尼衰减实验状态
     pub damping: Mutex<DampingExperiment>,
+    /// 单摆测g实验状态
+    pub pendulum: Mutex<PendulumExperiment>,
+    /// 最近一次温湿度（MQTT retain 读取后用此缓存推送给新 WS 客户端）
+    pub last_temp: Mutex<Option<f64>>,
+    pub last_rh: Mutex<Option<f64>>,
 }
 
 // ── HTTP 请求体类型 ─────────────────────────────────────────────────────
@@ -152,6 +153,18 @@ pub struct DampingStartReq {
     pub m1_g: f64,
 }
 
+#[derive(Deserialize)]
+pub struct PendulumConfigureReq {
+    pub gate: u8,
+    pub l_flag: f64,
+    pub l_m: f64,
+}
+
+#[derive(Deserialize)]
+pub struct PendulumReadyReq {
+    pub theta_deg: f64,
+}
+
 // ── Router ──────────────────────────────────────────────────────────────
 
 pub fn router(event_tx: broadcast::Sender<MqttEvent>, cmd_tx: mpsc::Sender<MqttCommand>) -> Router {
@@ -164,6 +177,9 @@ pub fn router(event_tx: broadcast::Sender<MqttEvent>, cmd_tx: mpsc::Sender<MqttC
         explosion: Mutex::new(ExplosionExperiment::new()),
         inelastic: Mutex::new(InelasticExperiment::new()),
         damping: Mutex::new(DampingExperiment::new()),
+        pendulum: Mutex::new(PendulumExperiment::new()),
+        last_temp: Mutex::new(None),
+        last_rh: Mutex::new(None),
     });
 
     Router::new()
@@ -173,6 +189,7 @@ pub fn router(event_tx: broadcast::Sender<MqttEvent>, cmd_tx: mpsc::Sender<MqttC
         .route("/explosion", get(explosion_handler))
         .route("/inelastic", get(inelastic_handler))
         .route("/damping", get(damping_handler))
+        .route("/pendulum", get(pendulum_handler))
         .route("/ws", get(ws_handler))
         // API — 校准
         .route("/api/cal/ready_sample", post(api_ready_sample))
@@ -184,6 +201,7 @@ pub fn router(event_tx: broadcast::Sender<MqttEvent>, cmd_tx: mpsc::Sender<MqttC
         .route("/api/cal/save_local", post(api_save_local))
         .route("/api/cal/export", post(api_export))
         .route("/api/cal/load_run", post(api_load_run))
+        .route("/api/cal/reset", post(api_cal_reset))
         // API — 动量守恒实验
         .route("/api/momentum/start", post(api_momentum_start))
         .route("/api/momentum/reset", post(api_momentum_reset))
@@ -204,6 +222,13 @@ pub fn router(event_tx: broadcast::Sender<MqttEvent>, cmd_tx: mpsc::Sender<MqttC
         .route("/api/damping/stop", post(api_damping_stop))
         .route("/api/damping/reset", post(api_damping_reset))
         .route("/api/damping/flip_sign", post(api_damping_flip_sign))
+        // API — 单摆测g实验
+        .route("/api/pendulum/configure", post(api_pendulum_configure))
+        .route("/api/pendulum/ready_sample", post(api_pendulum_ready_sample))
+        .route("/api/pendulum/confirm", post(api_pendulum_confirm))
+        .route("/api/pendulum/discard", post(api_pendulum_discard))
+        .route("/api/pendulum/fit", post(api_pendulum_fit))
+        .route("/api/pendulum/reset", post(api_pendulum_reset))
         // REST API
         .route("/api/runs", get(api_get_runs).post(api_create_run))
         .route("/api/runs/{id}", get(api_get_run))
@@ -232,6 +257,9 @@ async fn inelastic_handler() -> impl IntoResponse {
 }
 async fn damping_handler() -> impl IntoResponse {
     serve_static("damping.html").await
+}
+async fn pendulum_handler() -> impl IntoResponse {
+    serve_static("pendulum.html").await
 }
 
 async fn serve_static(filename: &str) -> impl IntoResponse {
@@ -293,12 +321,6 @@ async fn api_ready_sample(
     s.active_gate = req.gate;
     s.pending_h_mm = Some(req.h_mm);
     s.pending_sample = None;
-    // 清除原始 dt 缓存，递增 per-gate 序列号
-    let g = req.gate as usize;
-    if g < 2 {
-        s.last_raw_dt[g] = (0, 0);
-        s.last_raw_seq[g] += 1;
-    }
     state.has_pending.store(true, Ordering::Release);
     (
         axum::http::StatusCode::OK,
@@ -688,7 +710,6 @@ async fn api_load_run(
             // 加载前清除所有待捕获状态，防止残留数据污染
             s.pending_h_mm = None;
             s.pending_sample = None;
-            s.last_raw_dt = [(0, 0), (0, 0)];
             state.has_pending.store(false, Ordering::Release);
             s.points = run.data_points;
             s.last_fit = Some(run.result);
@@ -708,6 +729,88 @@ async fn api_load_run(
             Json(serde_json::json!({"ok": false, "msg": "未找到该运行记录"})),
         ),
     }
+}
+
+/// 重置所有校准：清除 session 数据、回复默认参数、通知 ESP32 双门复位。
+///
+/// POST /api/cal/reset
+///
+/// # JSON Body
+/// 无。
+///
+/// # Returns (200 OK)
+/// ```json
+/// {"ok": true, "msg": "校准已重置: Gate0/1 → L=10000μm τ=0ns"}
+/// ```
+async fn api_cal_reset(
+    state: State<Arc<AppState>>,
+) -> impl IntoResponse {
+    // 1. 重置 session 状态
+    {
+        let mut s = state.session.lock().await;
+        s.points.clear();
+        s.pending_h_mm = None;
+        s.pending_sample = None;
+        s.last_fit = None;
+        s.active_gate = 0;
+        s.esp32_cal = [(10000, 0), (10000, 0)];
+        // 重置本地存档
+        s.saved = storage::SavedCalibration::default();
+    }
+    state.has_pending.store(false, Ordering::Release);
+
+    // 2. 写入默认校准到磁盘
+    let saved = storage::SavedCalibration::default();
+    let _ = storage::save(&saved);
+
+    // 3. 推送默认参数到两个 ESP32 门
+    let mut acks = 0u8;
+    for gate_id in 0..=1u8 {
+        let mut rx = state.mqtt_events.subscribe();
+        if state.cmd_tx.send(MqttCommand::SetCalibration {
+            gate_id,
+            l_eff_um: 10000,
+            tau_offset_ns: 0,
+        }).await.is_err() {
+            tracing::warn!("cal reset: MQTT cmd channel closed for gate {gate_id}");
+            continue;
+        }
+
+        // 等待 ACK（每门最多 2 秒）
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match timeout(remaining, rx.recv()).await {
+                Ok(Ok(MqttEvent::CalibrationState {
+                    gate_id: ack_gate,
+                    l_eff_um: 10000,
+                    tau_offset_ns: 0,
+                })) if ack_gate == gate_id => {
+                    acks += 1;
+                    break;
+                }
+                Ok(Ok(_)) => continue,
+                Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => break,
+            }
+        }
+    }
+
+    let msg = if acks == 2 {
+        "校准已重置: Gate0/1 → L=10000μm τ=0ns (ESP32 已确认)".to_string()
+    } else if acks == 1 {
+        format!("校准已重置: 1/2 门已确认 ({acks}/2 ACK)")
+    } else {
+        "校准已重置: 本地参数已恢复默认 (ESP32 未响应)".to_string()
+    };
+
+    (
+        axum::http::StatusCode::OK,
+        Json(serde_json::json!({"ok": true, "msg": msg})),
+    )
 }
 
 // ── 动量守恒实验 API ────────────────────────────────────────────────────
@@ -1169,6 +1272,111 @@ async fn api_damping_flip_sign(state: State<Arc<AppState>>) -> impl IntoResponse
     }
 }
 
+// ── 单摆测g实验 API ───────────────────────────────────────────────────────
+
+/// 设置摆长和球半径。
+///
+/// POST /api/pendulum/configure
+async fn api_pendulum_configure(
+    state: State<Arc<AppState>>,
+    Json(req): Json<PendulumConfigureReq>,
+) -> impl IntoResponse {
+    let mut exp = state.pendulum.lock().await;
+    match exp.configure(req.gate, req.l_flag, req.l_m) {
+        Ok(pstate) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "state": pstate})),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": e})),
+        ),
+    }
+}
+
+/// 设置释放角度，进入就绪状态等待捕获。
+///
+/// POST /api/pendulum/ready_sample
+async fn api_pendulum_ready_sample(
+    state: State<Arc<AppState>>,
+    Json(req): Json<PendulumReadyReq>,
+) -> impl IntoResponse {
+    let mut exp = state.pendulum.lock().await;
+    match exp.ready_sample(req.theta_deg) {
+        Ok(pstate) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "state": pstate})),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": e})),
+        ),
+    }
+}
+
+/// 确认当前捕获的数据点，将其加入数据集。
+///
+/// POST /api/pendulum/confirm
+async fn api_pendulum_confirm(state: State<Arc<AppState>>) -> impl IntoResponse {
+    let mut exp = state.pendulum.lock().await;
+    match exp.confirm() {
+        Ok(pstate) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "state": pstate})),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": e})),
+        ),
+    }
+}
+
+/// 丢弃当前捕获的数据点。
+///
+/// POST /api/pendulum/discard
+async fn api_pendulum_discard(state: State<Arc<AppState>>) -> impl IntoResponse {
+    let mut exp = state.pendulum.lock().await;
+    match exp.discard() {
+        Ok(pstate) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "state": pstate})),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": e})),
+        ),
+    }
+}
+
+/// 执行线性拟合，计算 g 值。
+///
+/// POST /api/pendulum/fit
+async fn api_pendulum_fit(state: State<Arc<AppState>>) -> impl IntoResponse {
+    let mut exp = state.pendulum.lock().await;
+    match exp.fit() {
+        Ok(fit) => (
+            StatusCode::OK,
+            Json(serde_json::json!({"ok": true, "fit": fit, "state": exp.state()})),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({"ok": false, "msg": e})),
+        ),
+    }
+}
+
+/// 重置实验，清除所有数据。
+///
+/// POST /api/pendulum/reset
+async fn api_pendulum_reset(state: State<Arc<AppState>>) -> impl IntoResponse {
+    let mut exp = state.pendulum.lock().await;
+    let pstate = exp.reset();
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"ok": true, "state": pstate})),
+    )
+}
+
 // ── REST API ────────────────────────────────────────────────────────────────
 
 /// 获取所有保存的运行记录列表。
@@ -1401,6 +1609,8 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
     let runs = storage::list_runs();
     let init_msg = {
         let s = state.session.lock().await;
+        let temp_c = *state.last_temp.lock().await;
+        let rh_pct = *state.last_rh.lock().await;
         serde_json::json!({
             "type": "init",
             "saved_calibration": s.saved,
@@ -1409,6 +1619,8 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                 "1": {"l_eff_um": s.esp32_cal[1].0, "tau_offset_ns": s.esp32_cal[1].1},
             },
             "runs": runs,
+            "temp_c": temp_c,
+            "rh_pct": rh_pct,
         }).to_string()
     };
     let _ = ws_tx.send(Message::Text(init_msg.into())).await;
@@ -1429,6 +1641,9 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                     Some(Ok(Message::Ping(payload))) => {
                         let _ = ws_tx.send(Message::Pong(payload)).await;
                     }
+                    Some(Ok(Message::Text(text))) if text.contains(r#""ping""#) => {
+                        let _ = ws_tx.send(Message::Text(r#"{"type":"pong"}"#.into())).await;
+                    }
                     _ => {}
                 }
             }
@@ -1439,20 +1654,11 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                         // 先处理状态更新（不持有 ws_tx 锁）
                         match &e {
                             MqttEvent::Speed { gate_id, speed_ms, dt_us } => {
-                                let g = *gate_id as usize;
                                 let has_pending = state.has_pending.load(Ordering::Acquire);
-                                // dt 事件 (旧格式): 仅 speed==0 时缓存
-                                // 组合格式 (新): speed>0 且 dt>0 同时到达，直接写入缓存并触发捕获
-                                if *dt_us > 0 && g < 2 {
-                                    let mut s = state.session.lock().await;
-                                    if !has_pending || *gate_id == s.active_gate {
-                                        s.last_raw_dt[g] = (*dt_us, s.last_raw_seq[g]);
-                                    }
-                                }
-                                // speed 事件 + 有等待采集：捕获数据点（handle_sample_capture 内部二次校验锁后状态）
+                                // speed 事件带 dt（组合格式）且有待采集：捕获数据点
                                 if *speed_ms > 0.0 && has_pending {
                                     handle_sample_capture(
-                                        *gate_id, *speed_ms, &state.session, &state.has_pending, &mut ws_tx,
+                                        *gate_id, *speed_ms, *dt_us, &state.session, &state.has_pending, &mut ws_tx,
                                     ).await;
                                 }
                                 // ── 动量守恒实验：feed speed（独立于校准采集） ──
@@ -1492,6 +1698,16 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                                     let damping_json = dstate.to_json_value().to_string();
                                     let _ = ws_tx.send(Message::Text(damping_json.into())).await;
                                     drop(guard);
+
+                                    // ── 单摆测g实验：feed speed (仅 "ready" 阶段捕获) ──
+                                    {
+                                        let mut guard = state.pendulum.lock().await;
+                                        if let Some(pstate) = guard.feed_speed(*gate_id, *speed_ms, *dt_us) {
+                                            let json = serde_json::to_value(pstate).unwrap_or_default().to_string();
+                                            drop(guard);
+                                            let _ = ws_tx.send(Message::Text(json.into())).await;
+                                        }
+                                    }
                                 }
                             }
                             MqttEvent::CalibrationState { gate_id, l_eff_um, tau_offset_ns } => {
@@ -1500,7 +1716,12 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
                                     s.esp32_cal[*gate_id as usize] = (*l_eff_um, *tau_offset_ns);
                                 }
                             }
-                            _ => {}
+                            MqttEvent::Temperature { temp_c } => {
+                                *state.last_temp.lock().await = Some(*temp_c);
+                            }
+                            MqttEvent::Humidity { rh_pct } => {
+                                *state.last_rh.lock().await = Some(*rh_pct);
+                            }
                         }
                         // 广播事件到 WebSocket
                         let json = mqtt_event_to_json(&e);
@@ -1520,13 +1741,13 @@ async fn handle_ws(socket: WebSocket, state: Arc<AppState>) {
 async fn handle_sample_capture(
     gate_id: u8,
     speed_ms: f64,
+    dt_us: u64,
     session: &Mutex<CalSession>,
     has_pending: &AtomicBool,
     ws_tx: &mut futures_util::stream::SplitSink<WebSocket, Message>,
 ) {
     let json = {
         let mut s = session.lock().await;
-        // C2: 先检查 gate 匹配再 consume
         if s.pending_h_mm.is_none() {
             return;
         }
@@ -1537,28 +1758,11 @@ async fn handle_sample_capture(
             );
             return;
         }
-        let g = gate_id as usize;
-        let current_seq = if g < 2 { s.last_raw_seq[g] } else { 0 };
         let h_mm = s.pending_h_mm.as_ref().copied().unwrap();
+        let dt_meas_us = dt_us as f64;
 
-        // 优先使用 MQTT dt/state 主题的原始 dt 值
-        let dt_meas_us = if g < 2 {
-            let (dt, seq) = s.last_raw_dt[g];
-            if dt > 0 && seq == current_seq {
-                dt as f64
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
-
-        // dt 尚未到达：清除缓存并等待，防止跨测量污染
+        // dt 无效（旧格式或不合理）: 保留 has_pending，等下次事件重试
         if dt_meas_us < 0.001 {
-            if g < 2 {
-                s.last_raw_dt[g] = (0, 0);
-            }
-            has_pending.store(true, Ordering::Release);
             return;
         }
 
@@ -1717,6 +1921,9 @@ mod tests {
             explosion: Mutex::new(crate::explosion::ExplosionExperiment::new()),
             inelastic: Mutex::new(crate::inelastic::InelasticExperiment::new()),
             damping: Mutex::new(crate::damping::DampingExperiment::new()),
+            pendulum: Mutex::new(crate::pendulum::PendulumExperiment::new()),
+            last_temp: Mutex::new(None),
+            last_rh: Mutex::new(None),
         });
         let app = Router::new()
             .route("/ws", get(ws_handler))
@@ -1831,8 +2038,6 @@ mod tests {
                 points: vec![],
                 pending_h_mm: None,
                 pending_sample: None,
-                last_raw_dt: [(0, 0), (0, 0)],
-                last_raw_seq: [0, 0],
                 last_fit: Some(crate::calibration::FitResult {
                     l_eff_um: 10230.0,
                     tau_offset_ns: -150.0,
@@ -1850,6 +2055,9 @@ mod tests {
             explosion: Mutex::new(crate::explosion::ExplosionExperiment::new()),
             inelastic: Mutex::new(crate::inelastic::InelasticExperiment::new()),
             damping: Mutex::new(crate::damping::DampingExperiment::new()),
+            pendulum: Mutex::new(crate::pendulum::PendulumExperiment::new()),
+            last_temp: Mutex::new(None),
+            last_rh: Mutex::new(None),
         });
 
         let app = Router::new()

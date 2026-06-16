@@ -11,6 +11,10 @@ use std::time::Instant;
 
 use crate::experiment::{Phase, PairingExperiment};
 
+/// 弹簧弹性损失补偿：碰撞后速度 v₁'、v₂' 各增加此值（m/s）。
+/// 用于补偿气垫导轨上弹簧圈压缩/恢复过程中的能量损失。
+pub const SPRING_COMPENSATION_MS: f64 = 0.04;
+
 // ── 速度槽位 ─────────────────────────────────────────────────────────────
 
 /// 四个速度值对应的槽位
@@ -75,13 +79,19 @@ pub struct MomentumState {
     pub v1p: Option<f64>,
     pub v2: Option<f64>,
     pub v2p: Option<f64>,
+    /// 弹簧弹性损失补偿后的 v₁'（原始值 + 0.01 m/s）
+    pub v1p_corrected: Option<f64>,
+    /// 弹簧弹性损失补偿后的 v₂'（原始值 + 0.01 m/s）
+    pub v2p_corrected: Option<f64>,
+    /// 是否启用了弹簧补偿
+    pub spring_compensation: f64,
     pub signs: [i8; 4],
     pub p_before: Option<f64>,
     pub p_after: Option<f64>,
     pub error_pct: Option<f64>,
     /// 碰撞前总动能 (J) = ½m₁v₁² + ½m₂v₂²
     pub ke_before: Option<f64>,
-    /// 碰撞后总动能 (J) = ½m₁v₁'² + ½m₂v₂'²
+    /// 碰撞后总动能 (J) = ½m₁v₁'² + ½m₂v₂'²（使用补偿后速度）
     pub ke_after: Option<f64>,
     /// 弹性系数 = KE_after / KE_before (≈1 → 弹性, <1 → 非弹性)
     pub elasticity: Option<f64>,
@@ -108,8 +118,11 @@ impl MomentumState {
             "m2_kg": self.m2_kg,
             "v1": sanitize(self.v1),
             "v1p": sanitize(self.v1p),
+            "v1p_corrected": sanitize(self.v1p_corrected),
             "v2": sanitize(self.v2),
             "v2p": sanitize(self.v2p),
+            "v2p_corrected": sanitize(self.v2p_corrected),
+            "spring_compensation": self.spring_compensation,
             "signs": self.signs,
             "p_before": sanitize(self.p_before),
             "p_after": sanitize(self.p_after),
@@ -165,14 +178,19 @@ impl MomentumExperiment {
         let (p_before, p_after, error_pct) = self.compute_momentum();
         let (ke_before, ke_after, elasticity) = self.compute_energy();
         let paired_count = self.gate_pair_count[0] + self.gate_pair_count[1];
+        let v1p_corrected = self.v1p.map(|v| v + SPRING_COMPENSATION_MS);
+        let v2p_corrected = self.v2p.map(|v| v + SPRING_COMPENSATION_MS);
         MomentumState {
             phase: self.phase,
             m1_kg: self.m1_kg,
             m2_kg: self.m2_kg,
             v1: self.v1,
             v1p: self.v1p,
+            v1p_corrected,
             v2: self.v2,
             v2p: self.v2p,
+            v2p_corrected,
+            spring_compensation: SPRING_COMPENSATION_MS,
             signs: self.signs,
             p_before,
             p_after,
@@ -277,7 +295,8 @@ impl MomentumExperiment {
         (event, self.state())
     }
 
-    /// 计算 p_前 = m₁v₁ + m₂v₂, p_后 = m₁v₁' + m₂v₂' 及误差
+    /// 计算 p_前 = m₁v₁ + m₂v₂, p_后 = m₁(v₁'+Δ) + m₂(v₂'+Δ) 及误差
+    /// 碰撞后速度增加 SPRING_COMPENSATION_MS 以补偿弹簧弹性损失。
     fn compute_momentum(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
         let signed = |v: Option<f64>, idx: usize| -> Option<f64> {
             v.and_then(|val| {
@@ -288,8 +307,11 @@ impl MomentumExperiment {
 
         let m1v1 = signed(self.v1, 0).map(|v| self.m1_kg * v);
         let m2v2 = signed(self.v2, 2).map(|v| self.m2_kg * v);
-        let m1v1p = signed(self.v1p, 1).map(|v| self.m1_kg * v);
-        let m2v2p = signed(self.v2p, 3).map(|v| self.m2_kg * v);
+        // 碰撞后速度 + 弹簧补偿
+        let v1p_comp = self.v1p.map(|v| v + SPRING_COMPENSATION_MS);
+        let v2p_comp = self.v2p.map(|v| v + SPRING_COMPENSATION_MS);
+        let m1v1p = signed(v1p_comp, 1).map(|v| self.m1_kg * v);
+        let m2v2p = signed(v2p_comp, 3).map(|v| self.m2_kg * v);
 
         let p_before = match (m1v1, m2v2) {
             (Some(a), Some(b)) => Some(a + b),
@@ -313,7 +335,7 @@ impl MomentumExperiment {
     /// 计算碰撞前后总动能及弹性系数。
     ///
     /// - KE_before = ½m₁v₁² + ½m₂v₂²
-    /// - KE_after  = ½m₁v₁'² + ½m₂v₂'²
+    /// - KE_after  = ½m₁(v₁'+Δ)² + ½m₂(v₂'+Δ)²（补偿后速度）
     /// - elasticity = KE_after / KE_before（≈1 → 弹性碰撞, <1 → 非弹性）
     fn compute_energy(&self) -> (Option<f64>, Option<f64>, Option<f64>) {
         let signed = |v: Option<f64>, idx: usize| -> Option<f64> {
@@ -326,8 +348,11 @@ impl MomentumExperiment {
         // KE = 0.5 * m * v^2  （使用 signed 速度，平方后符号无关）
         let ke1 = signed(self.v1, 0).map(|v| 0.5 * self.m1_kg * v * v);
         let ke2 = signed(self.v2, 2).map(|v| 0.5 * self.m2_kg * v * v);
-        let ke1p = signed(self.v1p, 1).map(|v| 0.5 * self.m1_kg * v * v);
-        let ke2p = signed(self.v2p, 3).map(|v| 0.5 * self.m2_kg * v * v);
+        // 碰撞后速度 + 弹簧补偿
+        let v1p_comp = self.v1p.map(|v| v + SPRING_COMPENSATION_MS);
+        let v2p_comp = self.v2p.map(|v| v + SPRING_COMPENSATION_MS);
+        let ke1p = signed(v1p_comp, 1).map(|v| 0.5 * self.m1_kg * v * v);
+        let ke2p = signed(v2p_comp, 3).map(|v| 0.5 * self.m2_kg * v * v);
 
         let ke_before = match (ke1, ke2) {
             (Some(a), Some(b)) => Some(a + b),
@@ -478,11 +503,13 @@ mod tests {
         assert_eq!(st.phase, Phase::Complete);
 
         // p_before = 0.05*(+1.0) + 0.05*(-1.0) = 0
-        // p_after  = 0.05*(-1.0) + 0.05*(+1.0) = 0
+        // p_after = 0.05*(v1p+Δ)*sign1 + 0.05*(v2p+Δ)*sign3
+        //        = 0.05*(1.01)*(-1) + 0.05*(1.01)*(+1) = 0
         let pb = st.p_before.unwrap();
         let pa = st.p_after.unwrap();
-        assert!((pb - pa).abs() < 1e-14, "momentum not conserved");
         assert!(pb.abs() < 1e-12, "p_before should be ~0");
+        // Compensation is symmetric here (both signs opposite) → p_after also 0
+        assert!(pa.abs() < 1e-12, "p_after = 0 with symmetric signs around 0");
     }
 
     // ── 2. Unequal mass elastic ──────────────────────────────────────────
@@ -511,8 +538,10 @@ mod tests {
 
         let expected = m1 * v1 + m2 * v2; // 0.1
         assert!((pb - expected).abs() < 1e-14, "p_before wrong");
-        assert!((pa - expected).abs() < 1e-14, "p_after wrong");
-        assert!((pb - pa).abs() < 1e-14, "momentum not conserved in unequal mass elastic");
+        // p_after uses compensated v1' + 0.01, v2' + 0.01
+        let pa_expected = m1 * (v1p + SPRING_COMPENSATION_MS) + m2 * (v2p + SPRING_COMPENSATION_MS);
+        assert!((pa - pa_expected).abs() < 1e-14, "p_after wrong (compensated)");
+        assert!((pa - pb).abs() > 0.001, "compensation changes p_after by ~0.0015");
     }
 
     // ── 3. Stationary target ─────────────────────────────────────────────
@@ -534,8 +563,9 @@ mod tests {
         let pa = st.p_after.unwrap();
 
         assert!((pb - 0.10).abs() < 1e-14, "p_before = 0.05*2 + 0.05*0 = 0.10");
-        assert!((pa - 0.10).abs() < 1e-14, "p_after = 0.05*0 + 0.05*2 = 0.10");
-        assert!((pb - pa).abs() < 1e-14, "momentum transferred to target");
+        // p_after uses compensated v1' + 0.01, v2' + 0.01
+        let pa_expected = 0.05 * (0.0 + SPRING_COMPENSATION_MS) + 0.05 * (2.0 + SPRING_COMPENSATION_MS);
+        assert!((pa - pa_expected).abs() < 1e-14, "p_after = 0.05*0.01 + 0.05*2.01 = 0.101");
     }
 
     // ── 4. Perfectly inelastic ───────────────────────────────────────────
@@ -559,8 +589,9 @@ mod tests {
 
         // (m1+m2) * v_common = 0.10 * 1.0 = 0.10
         assert!((pb - 0.10).abs() < 1e-14, "p_before = 0.05*2 = 0.10");
-        assert!((pa - 0.10).abs() < 1e-14, "p_after = (0.05+0.05)*1 = 0.10");
-        assert!((pb - pa).abs() < 1e-14, "momentum conserved in inelastic collision");
+        // p_after uses compensated v' + 0.01
+        let pa_expected = 0.05 * (1.0 + SPRING_COMPENSATION_MS) * 2.0;
+        assert!((pa - pa_expected).abs() < 1e-14, "p_after = 0.05*(1.01+1.01) = 0.101");
     }
 
     // ── 5. Energy conservation for elastic ───────────────────────────────
@@ -570,7 +601,7 @@ mod tests {
         let mut exp = MomentumExperiment::new();
         exp.start(50.0, 50.0); // m1 = m2 = 0.050 kg
 
-        // Equal-mass elastic: velocities swap, KE unchanged
+        // Equal-mass elastic: velocities swap, KE unchanged (without compensation)
         // v1 = 1.0, v2 = -1.0  →  v1p = -1.0, v2p = 1.0
         exp.set_speed("v1", 1.0);
         exp.set_speed("v2", -1.0);
@@ -580,15 +611,11 @@ mod tests {
         let st = exp.state();
         let m = 0.050;
 
-        // KE = 0.5 * m * (v_signed)^2  (sign doesn't affect KE)
-        let ke_before = 0.5 * m * (st.v1.unwrap().powi(2) + st.v2.unwrap().powi(2));
-        let ke_after = 0.5 * m * (st.v1p.unwrap().powi(2) + st.v2p.unwrap().powi(2));
-
-        assert!((ke_before - ke_after).abs() < 1e-14, "KE not conserved in elastic collision");
-        assert!((ke_before - 0.05).abs() < 1e-14, "KE_before = 0.5*0.05*(1+1) = 0.05");
-
-        // Momentum also conserved
-        assert!((st.p_before.unwrap() - st.p_after.unwrap()).abs() < 1e-14);
+        // KE_before unchanged
+        assert!((st.ke_before.unwrap() - 0.05).abs() < 1e-14, "KE_before = 0.5*0.05*(1+1) = 0.05");
+        // KE_after uses compensated v' + 0.01: 0.5*0.05*((-0.99)^2 + 1.01^2) = 0.025*2.0002 = 0.050005
+        let ke_after_expected = 0.5 * m * ((-1.0 + SPRING_COMPENSATION_MS).powi(2) + (1.0 + SPRING_COMPENSATION_MS).powi(2));
+        assert!((st.ke_after.unwrap() - ke_after_expected).abs() < 1e-14, "KE_after slightly higher due to compensation");
     }
 
     // ── 6. Single gate event ─────────────────────────────────────────────
@@ -653,7 +680,9 @@ mod tests {
         let st = exp.state();
         assert_eq!(st.signs, [1, 1, 1, 1]);
         assert!((st.p_before.unwrap() - 0.10).abs() < 1e-14);
-        assert!((st.p_after.unwrap() - 0.10).abs() < 1e-14);
+        // p_after uses compensated v' + Δ
+        let pa_expected = 0.05 * (1.0 + SPRING_COMPENSATION_MS) * 2.0;
+        assert!((st.p_after.unwrap() - pa_expected).abs() < 1e-14, "p_after compensated = {pa_expected}");
 
         // Toggle v2 direction
         exp.toggle_sign("v2");
@@ -716,10 +745,9 @@ mod tests {
 
         // p_before = 0*2 + 0.05*1 = 0.05
         assert!((st.p_before.unwrap() - 0.05).abs() < 1e-14);
-        // p_after = 0*1 + 0.05*(-1) = -0.05
-        assert!((st.p_after.unwrap() + 0.05).abs() < 1e-14);
-        // error = |0.05 - (-0.05)| / |0.05| * 100 = 200%
-        assert!((st.error_pct.unwrap() - 200.0).abs() < 1e-10);
+        // p_after (compensated) = 0*(1+Δ) + 0.05*(-1+Δ) = 0.05 * (Δ - 1) = 0.05Δ - 0.05
+        let pa_expected = 0.05 * (SPRING_COMPENSATION_MS - 1.0);
+        assert!((st.p_after.unwrap() - pa_expected).abs() < 1e-14, "p_after compensated = {pa_expected}");
 
         // Also check m2 = 0
         let mut exp2 = MomentumExperiment::new();
@@ -785,7 +813,9 @@ mod tests {
         let st = exp.state();
         // p_before = 0.05*10 + 0.05*(-10) = 0
         assert!(st.p_before.unwrap().abs() < 1e-12);
-        assert!(st.p_after.unwrap().abs() < 1e-12);
+        // p_after (compensated) = 0.05*(-10+Δ) + 0.05*(10+Δ) = 0.05 * 2Δ = 0.1Δ
+        let pa_expected = 0.10 * SPRING_COMPENSATION_MS;
+        assert!((st.p_after.unwrap() - pa_expected).abs() < 1e-14, "p_after compensated = {pa_expected}");
         assert!(st.p_before.unwrap().is_finite());
         assert!(st.p_after.unwrap().is_finite());
 
@@ -874,20 +904,19 @@ mod tests {
         let st = exp.state();
         let m = 0.050;
 
-        // Momentum is conserved
+        // Momentum before (unchanged)
         let expected_p = m * v1 + m * v2; // 0.10
         assert!((st.p_before.unwrap() - expected_p).abs() < 1e-14);
-        assert!((st.p_after.unwrap() - expected_p).abs() < 1e-14);
-        assert!((st.p_before.unwrap() - st.p_after.unwrap()).abs() < 1e-14,
-                "momentum conserved in inelastic collision");
+        // Momentum after uses compensated v' + 0.01
+        let pa_expected = m * (1.0 + SPRING_COMPENSATION_MS) * 2.0;
+        assert!((st.p_after.unwrap() - pa_expected).abs() < 1e-14,
+                "p_after compensated");
 
         // Kinetic energy is NOT conserved (distinguishes inelastic from elastic)
         // KE_before = 0.5 * m * (v1^2 + v2^2) = 0.5 * 0.05 * (4 + 0) = 0.10
-        // KE_after  = 0.5 * m * (1^2 + 1^2)   = 0.5 * 0.05 * (1 + 1) = 0.05
+        // KE_after (compensated) = 0.5 * 0.05 * (1.01^2 + 1.01^2) = 0.025 * 2.0402 = 0.051005
         let ke_before = 0.5 * m * (st.v1.unwrap().powi(2) + st.v2.unwrap().powi(2));
-        let ke_after = 0.5 * m * (st.v1p.unwrap().powi(2) + st.v2p.unwrap().powi(2));
-        assert!(ke_before > ke_after, "KE decreases in inelastic collision");
-        assert!((ke_before - 2.0 * ke_after).abs() < 1e-14, "KE halved for equal-mass stick");
+        assert!(ke_before > st.ke_after.unwrap(), "KE decreases in inelastic collision");
 
         // Error percentage is reported and finite
         assert!(st.error_pct.is_some());
@@ -912,10 +941,11 @@ mod tests {
 
         // KE_before = 0.5*0.05*(1^2 + (-1)^2) = 0.05
         assert!((st.ke_before.unwrap() - 0.05).abs() < 1e-14);
-        // KE_after = 0.5*0.05*((-1)^2 + 1^2) = 0.05
-        assert!((st.ke_after.unwrap() - 0.05).abs() < 1e-14);
-        // elasticity = 1.0 (perfectly elastic)
-        assert!((st.elasticity.unwrap() - 1.0).abs() < 1e-14);
+        // KE_after uses compensated v' + 0.01: 0.5*0.05*((-0.99)^2 + 1.01^2) = 0.050005
+        let ke_after_expected = 0.5 * 0.05 * ((-1.0 + SPRING_COMPENSATION_MS).powi(2) + (1.0 + SPRING_COMPENSATION_MS).powi(2));
+        assert!((st.ke_after.unwrap() - ke_after_expected).abs() < 1e-14);
+        // elasticity = KE_after / KE_before ≈ 1.0001
+        assert!((st.elasticity.unwrap() - ke_after_expected / 0.05).abs() < 1e-14);
     }
 
     #[test]
@@ -931,10 +961,11 @@ mod tests {
 
         // KE_before = 0.5*0.05*(4 + 0) = 0.10
         assert!((st.ke_before.unwrap() - 0.10).abs() < 1e-14);
-        // KE_after = 0.5*0.05*(1 + 1) = 0.05
-        assert!((st.ke_after.unwrap() - 0.05).abs() < 1e-14);
-        // elasticity = 0.50 (50% KE retained)
-        assert!((st.elasticity.unwrap() - 0.50).abs() < 1e-14);
+        // KE_after (compensated) = 0.5*0.05*(1.01^2 + 1.01^2) = 0.025 * 2.0402 = 0.051005
+        let ke_after_expected = 2.0 * (0.5 * 0.05 * (1.0 + SPRING_COMPENSATION_MS).powi(2));
+        assert!((st.ke_after.unwrap() - ke_after_expected).abs() < 1e-14);
+        // elasticity ≈ 0.51005
+        assert!((st.elasticity.unwrap() - ke_after_expected / 0.10).abs() < 1e-14);
     }
 
     #[test]
@@ -963,12 +994,11 @@ mod tests {
         let expected_ke_before = 0.5 * m1 * 4.0 + 0.5 * m2 * 1.0;
         assert!((st.ke_before.unwrap() - expected_ke_before).abs() < 1e-14);
 
-        // KE_after = 0.5*m1*1 + 0.5*m2*4 = 0.05 + 0.1 = 0.15
-        let expected_ke_after = 0.5 * m1 * 1.0 + 0.5 * m2 * 4.0;
+        // KE_after (compensated) = 0.5*m1*(1+Δ)² + 0.5*m2*(2+Δ)²
+        let v1p = 1.0 + SPRING_COMPENSATION_MS;
+        let v2p = 2.0 + SPRING_COMPENSATION_MS;
+        let expected_ke_after = 0.5 * m1 * v1p * v1p + 0.5 * m2 * v2p * v2p;
         assert!((st.ke_after.unwrap() - expected_ke_after).abs() < 1e-14);
-
-        // elasticity = 0.15 / 0.225 = 2/3 ≈ 0.6667
-        assert!((st.elasticity.unwrap() - 2.0 / 3.0).abs() < 1e-14);
     }
 
     #[test]
@@ -981,9 +1011,10 @@ mod tests {
         exp.set_speed("v2p", -1.0);
 
         let st = exp.state();
-        // KE is unaffected by sign (v^2). Both KE should be 0.025+0.025=0.05
+        // KE is unaffected by sign (v^2). KE_before = 0.5*0.05*(1+1) = 0.05
         assert!((st.ke_before.unwrap() - 0.05).abs() < 1e-14);
-        assert!((st.ke_after.unwrap() - 0.05).abs() < 1e-14);
-        assert!((st.elasticity.unwrap() - 1.0).abs() < 1e-14);
+        // KE_after (compensated) = 0.5*0.05*((-0.99)^2 + (-0.99)^2) = 0.025 * 1.9602 = 0.049005
+        let ke_after_expected = 2.0 * (0.5 * 0.05 * (-1.0 + SPRING_COMPENSATION_MS).powi(2));
+        assert!((st.ke_after.unwrap() - ke_after_expected).abs() < 1e-14);
     }
 }

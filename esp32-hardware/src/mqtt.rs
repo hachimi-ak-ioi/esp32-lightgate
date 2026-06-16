@@ -19,10 +19,11 @@ use embassy_time::{Duration, Timer, with_timeout};
 use esp_radio::wifi::scan::ScanConfig;
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{
-    AuthenticationMethod, Config as WifiConfig, PowerSaveMode, Ssid, WifiController,
+    AuthenticationMethod, Config as WifiConfig, Ssid, WifiController,
 };
 use heapless::String as HString;
-use minimq::{ConfigBuilder, Publication, QoS, Session, SubscriptionOptions, TopicFilter, Will};
+use minimq::{ConfigBuilder, Publication, Session, SubscriptionOptions, TopicFilter, Will};
+pub use minimq::QoS;
 use static_cell::StaticCell;
 
 use crate::MQTT_ALIVE;
@@ -81,10 +82,14 @@ cfg_if::cfg_if! {
 pub struct MqttPublish {
     pub topic: HString<64>,
     pub payload: HString<32>,
+    pub qos: QoS,
+    pub retain: bool,
 }
 
-/// MQTT actor 信箱。容量 8，满了会丢弃新消息（所有发送方均使用 try_send）。
-pub static MQTT_MAILBOX: Channel<CriticalSectionRawMutex, MqttPublish, 8> = Channel::new();
+/// MQTT actor 信箱。
+/// 容量 32，给 gate 数据（每次通过 2 条 QoS 2）和 DHT22 数据（2 条）提供足够突发缓冲。
+/// 满了会丢弃新消息（所有发送方均使用 try_send）。
+pub static MQTT_MAILBOX: Channel<CriticalSectionRawMutex, MqttPublish, 32> = Channel::new();
 
 // ── 网络栈初始化 ──────────────────────────────────────────────────────
 
@@ -113,10 +118,8 @@ pub async fn net_task(mut runner: Runner<'static, esp_radio::wifi::Interface<'st
 // ── WiFi 连接 ──────────────────────────────────────────────────────────
 
 fn wifi_connect(ctrl: &mut WifiController<'_>) {
-    // 连接前预先降低 TX 功率和启用省电，避免射频校准/连接时 21dBm 全功率
-    // 导致 USB 500mA 供电欠压
-    let _ = ctrl.set_max_tx_power(40); // ~10 dBm, 近距离 AP 足够
-    let _ = ctrl.set_power_saving(PowerSaveMode::Maximum);
+    // 最大 Wi-Fi 发射功率（84 × 0.25 dBm = 21 dBm），提供最佳通信可靠性
+    let _ = ctrl.set_max_tx_power(84);
     esp_println::println!("[mqtt] WiFi connecting...");
     let cfg = StationConfig::default()
         .with_ssid(Ssid::from(WIFI_SSID))
@@ -249,9 +252,8 @@ pub async fn mqtt_task(mut controller: WifiController<'static>, stack: Stack<'st
     let ip = stack.config_v4().unwrap().address.address();
     esp_println::println!("[wifi] ready, IP: {}", ip);
 
-    // 进一步降低稳态功耗（连接前已在 wifi_connect 预设 TX=10dBm + PowerSave）
-    let _ = controller.set_max_tx_power(56); // → ~14 dBm
-    let _ = controller.set_power_saving(PowerSaveMode::Maximum);
+    // 稳态同样保持最大发射功率，确保 MQTT 发布不丢包
+    let _ = controller.set_max_tx_power(84); // 最大 21 dBm
 
     let client_id = alloc::format!("lightgate-{}", DEVICE_NONCE);
 
@@ -420,15 +422,13 @@ async fn mqtt_actor(stack: Stack<'_>, client_id: &str) -> Result<(), ()> {
 
         // ── 发 outbound（传感器事件） ────────────────────────────
         // 非阻塞 drain：信箱中所有累积消息一次发完。
-        // 不存在"等 100ms 才发"的问题。
         while let Ok(msg) = MQTT_MAILBOX.try_receive() {
-            if let Err(e) = mqtt
-                .publish(
-                    Publication::new(msg.topic.as_str(), msg.payload.as_bytes())
-                        .qos(QoS::AtMostOnce),
-                )
-                .await
-            {
+            let mut pub_ = Publication::new(msg.topic.as_str(), msg.payload.as_bytes())
+                .qos(msg.qos);
+            if msg.retain {
+                pub_ = pub_.retain();
+            }
+            if let Err(e) = mqtt.publish(pub_).await {
                 esp_println::println!("[mqtt] publish error: {:?}", e);
                 return Err(());
             }
@@ -572,12 +572,12 @@ pub fn fmt_dt(dt_us: u32) -> HString<32> {
     s
 }
 
-/// 组合格式化：speed_m_s 和 dt_us → "speed,dt" 单条 MQTT payload
+/// 组合格式化：speed_m_s 和 dt_us → "speed,dt_us" 单条 MQTT payload
 pub fn format_speed_dt(speed_mm_s: u32, dt_us: u32) -> HString<32> {
     let mut s = HString::new();
     s.push_str(fmt_speed(speed_mm_s).as_str()).ok();
     s.push_str(",").ok();
-    s.push_str(fmt_dt(dt_us).as_str()).ok();
+    write_int(&mut s, dt_us);
     s
 }
 
@@ -774,17 +774,17 @@ mod tests {
 
     #[test]
     fn format_speed_dt_typical() {
-        assert_eq!(format_speed_dt(1234, 5678).as_str(), "1.23,5.678");
+        assert_eq!(format_speed_dt(1234, 5678).as_str(), "1.23,5678");
     }
 
     #[test]
     fn format_speed_dt_zero() {
-        assert_eq!(format_speed_dt(0, 0).as_str(), "0.00,0.000");
+        assert_eq!(format_speed_dt(0, 0).as_str(), "0.00,0");
     }
 
     #[test]
     fn format_speed_dt_round_numbers() {
-        assert_eq!(format_speed_dt(1000, 1000).as_str(), "1.00,1.000");
+        assert_eq!(format_speed_dt(1000, 1000).as_str(), "1.00,1000");
     }
 
     // ─── Calibration ACK message formatting ───────────────────────
@@ -894,7 +894,8 @@ mod tests {
         let msg = MqttPublish {
             topic: h64("test/topic"),
             payload: h32("hello"),
-        };
+         qos: QoS::AtMostOnce,
+         retain: false, };
         assert!(MQTT_MAILBOX.try_send(msg).is_ok());
         assert_eq!(MQTT_MAILBOX.len(), 1);
         assert!(!MQTT_MAILBOX.is_empty());
@@ -913,13 +914,15 @@ mod tests {
             .try_send(MqttPublish {
                 topic: h64("first"),
                 payload: h32("1"),
-            })
+             qos: QoS::AtMostOnce,
+             retain: false, })
             .ok();
         MQTT_MAILBOX
             .try_send(MqttPublish {
                 topic: h64("second"),
                 payload: h32("2"),
-            })
+             qos: QoS::AtMostOnce,
+             retain: false, })
             .ok();
 
         assert_eq!(MQTT_MAILBOX.try_receive().unwrap().topic.as_str(), "first");
@@ -944,7 +947,8 @@ mod tests {
             let msg = MqttPublish {
                 topic: h64(&format!("topic/{i}")),
                 payload: h32("p"),
-            };
+             qos: QoS::AtMostOnce,
+             retain: false, };
             assert!(
                 MQTT_MAILBOX.try_send(msg).is_ok(),
                 "try_send failed at index {i}"
@@ -957,7 +961,8 @@ mod tests {
         let overflow = MqttPublish {
             topic: h64("overflow"),
             payload: h32("x"),
-        };
+         qos: QoS::AtMostOnce,
+         retain: false, };
         assert!(MQTT_MAILBOX.try_send(overflow).is_err());
         assert!(MQTT_MAILBOX.is_full());
     }
@@ -971,7 +976,8 @@ mod tests {
             let msg = MqttPublish {
                 topic: h64("t"),
                 payload: h32("p"),
-            };
+             qos: QoS::AtMostOnce,
+             retain: false, };
             let _ = MQTT_MAILBOX.try_send(msg);
         }
         assert!(MQTT_MAILBOX.is_full());
@@ -985,7 +991,8 @@ mod tests {
         let msg = MqttPublish {
             topic: h64("recovered"),
             payload: h32("ok"),
-        };
+         qos: QoS::AtMostOnce,
+         retain: false, };
         assert!(MQTT_MAILBOX.try_send(msg).is_ok());
         assert_eq!(MQTT_MAILBOX.len(), 8);
     }
@@ -1081,6 +1088,8 @@ mod tests {
         let msg = MqttPublish {
             topic: h64("homeassistant/sensor/lightgate-a3f1/speed/state"),
             payload: h32("1.23,5.678"),
+            qos: QoS::AtMostOnce,
+            retain: false,
         };
         assert_eq!(
             msg.topic.as_str(),
@@ -1097,6 +1106,8 @@ mod tests {
         let msg = MqttPublish {
             topic: h64(long_topic),
             payload: h32("0,10000,0"),
+            qos: QoS::AtMostOnce,
+            retain: false,
         };
         assert_eq!(msg.topic.as_str(), long_topic);
     }

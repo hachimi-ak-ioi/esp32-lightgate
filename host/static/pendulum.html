@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>单摆测g — 高中物理实验 - 验证动量守恒定律自动化实验系统</title>
+<script src="/static/vendor/chart.umd.min.js"></script>
+<script src="/static/lightgate-common.js"></script>
+<link rel="stylesheet" href="/static/vendor/katex.min.css">
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  .help { font-size: 0.8rem; color: var(--fg-muted); margin-bottom: 10px; line-height: 1.6; }
+  .help b { color: var(--fg-secondary); }
+</style>
+</head>
+<body>
+<main class="container">
+  <header>
+    <h1>单摆测g</h1>
+    <div class="status-bar">
+      <span id="mqtt-status" class="status-dot status-unknown">连接中</span>
+      <span id="phase-indicator" class="phase-badge phase-idle">未开始</span>
+      <a href="/" class="btn btn-sm">返回</a>
+    </div>
+  </header>
+
+  <div class="card">
+    <h2>配置</h2>
+    <p class="help"><b>l</b>：遮光条到支点的距离（光闸测量位置，用米尺测量）。<b>L</b>：摆球<b>球心</b>到支点的距离（用米尺测量）。速度修正：v<sub>球</sub> = v<sub>遮光条</sub> × L / l。</p>
+    <div class="config-row">
+      <div class="form-group">
+        <label for="gate-select">光闸</label>
+        <select id="gate-select" style="width:100px;padding:8px 12px;background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--radius);color:var(--fg-primary);font-size:1rem">
+          <option value="0">Gate 0</option>
+          <option value="1">Gate 1</option>
+        </select>
+      </div>
+      <div class="form-group">
+        <label for="l-flag">遮光条距支点 l (m)</label>
+        <input type="number" id="l-flag" value="1.0" step="0.01" min="0.01">
+      </div>
+      <div class="form-group">
+        <label for="l-m">球心距支点 L (m)</label>
+        <input type="number" id="l-m" value="1.0" step="0.01" min="0.01">
+      </div>
+      <button class="btn btn-primary" id="btn-configure" style="align-self:end">应用</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>采集数据点</h2>
+    <p class="help">① 输入释放角 → ② 点击"就绪" → ③ 将摆球拉到对应角度，<b>松手释放</b>（不要推） → ④ 球通过最低点光闸时自动捕获 → ⑤ 确认或丢弃。建议采集 5~15 个不同角度（如 5°, 10°, 15°, …, 30°），角度跨度越大拟合越准。</p>
+    <div class="config-row">
+      <div class="form-group">
+        <label for="theta-deg">释放角 θ₀ (度)</label>
+        <input type="number" id="theta-deg" value="15" step="0.5" min="0.5" max="90">
+      </div>
+      <button class="btn btn-primary" id="btn-ready" style="align-self:end">就绪</button>
+    </div>
+
+    <div class="sample-preview" id="capture-preview" style="display:none">
+      <div class="sample-grid">
+        <span id="preview-info"></span>
+      </div>
+      <div class="btn-group">
+        <button class="btn btn-ok" id="btn-confirm">确认</button>
+        <button class="btn btn-warn" id="btn-discard">丢弃</button>
+      </div>
+    </div>
+
+    <div class="feedback" id="feedback"></div>
+
+    <p class="help">v<sub>meas</sub>：光闸实测遮光条速度。v<sub>corr</sub>：修正到球心 = v<sub>meas</sub> × L / l。X、Y：由 θ、v<sub>corr</sub> 以及球心距支点 L 计算出的中间变量。残差：数据点与拟合直线的偏离，黄色为异常值 (&gt;3σ)</p>
+
+    <table>
+      <thead>
+        <tr>
+          <th>#</th><th>θ(deg)</th><th>v<sub>meas</sub></th><th>v<sub>corr</sub></th><th>X</th><th>Y</th><th>残差</th>
+        </tr>
+      </thead>
+      <tbody id="data-table"></tbody>
+    </table>
+    <div class="btn-group">
+      <button class="btn btn-primary" id="btn-fit" disabled>拟合计算 g</button>
+      <button class="btn" id="btn-reset">重置</button>
+    </div>
+  </div>
+
+  <div class="card" id="fit-section" style="display:none">
+    <h2>拟合结果</h2>
+    <p class="help">模型：X = (k/m)·Y + 1/g。空气阻力被吸收到斜率 k/m 中，<b>截距 1/g 不受阻力影响</b>——这是该方法的核心优势。R² 越接近 1 说明线性关系越好。</p>
+    <div class="formula-bar">
+      <span class="cal-formula" id="equation-katex"></span>
+    </div>
+    <div class="result-grid" id="fit-grid"></div>
+    <div class="chart-wrap">
+      <canvas id="pendulum-chart"></canvas>
+    </div>
+    <div class="feedback" id="fit-diagnostics"></div>
+  </div>
+
+  <div class="card">
+    <h2>日志</h2>
+    <div id="log-container" class="log-box"><div class="log-empty">--</div></div>
+  </div>
+</main>
+<script src="/static/vendor/katex.min.js"></script>
+<script src="/static/pendulum.js"></script>
+</body>
+</html>

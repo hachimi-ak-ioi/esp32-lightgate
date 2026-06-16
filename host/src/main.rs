@@ -5,6 +5,7 @@ mod explosion;
 mod inelastic;
 mod momentum;
 mod mqtt;
+mod pendulum;
 mod storage;
 mod web;
 

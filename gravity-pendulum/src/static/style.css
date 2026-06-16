@@ -1,0 +1,302 @@
+/* 单摆测重力加速度 g — Web UI */
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  --bg: #f4f6f8;
+  --card: #fff;
+  --border: #dce0e6;
+  --fg: #1a202c;
+  --muted: #6b7588;
+  --accent: #3b82d9;
+  --good: #1d8a4f;
+  --bad: #d43d3d;
+  --warn: #b8860b;
+  --radius: 8px;
+  --shadow: 0 1px 3px rgba(0,0,0,.05), 0 1px 2px rgba(0,0,0,.04);
+  --sans: -apple-system, Inter, "Noto Sans SC", system-ui, sans-serif;
+  --mono: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+}
+
+body {
+  font-family: var(--sans);
+  background: var(--bg);
+  color: var(--fg);
+  line-height: 1.6;
+  min-height: 100vh;
+}
+
+.container {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 32px 16px 64px;
+}
+
+header {
+  text-align: center;
+  padding: 40px 0 24px;
+}
+header h1 {
+  font-size: 1.6rem;
+  font-weight: 700;
+  letter-spacing: -.02em;
+}
+header .subtitle {
+  color: var(--muted);
+  font-size: .9rem;
+  margin-top: 4px;
+}
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 24px 28px;
+  margin-bottom: 16px;
+  box-shadow: var(--shadow);
+}
+.card h2 {
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+.card h3 {
+  font-size: .9rem;
+  font-weight: 600;
+  color: var(--muted);
+  margin: 20px 0 10px;
+}
+.help {
+  font-size: .85rem;
+  color: var(--muted);
+  margin-bottom: 14px;
+  line-height: 1.7;
+}
+.help b { color: var(--fg); }
+.help code {
+  background: var(--bg);
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: var(--mono);
+  font-size: .85em;
+  border: 1px solid var(--border);
+}
+
+.form-row {
+  display: flex;
+  gap: 14px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.field label {
+  font-size: .8rem;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+input[type="number"] {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--fg);
+  padding: 9px 14px;
+  font-size: .95rem;
+  font-family: var(--mono);
+  width: 170px;
+  transition: border-color .15s, background .15s;
+}
+input[type="number"]:focus {
+  outline: none;
+  border-color: #8892a4;
+  background: #eef0f2;
+}
+
+.btn {
+  padding: 9px 22px;
+  border: none;
+  border-radius: 6px;
+  font-size: .9rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all .15s;
+  white-space: nowrap;
+}
+.btn:disabled { opacity: .35; cursor: not-allowed; }
+.btn-primary {
+  background: var(--accent);
+  color: #fff;
+}
+.btn-primary:hover:not(:disabled) { background: #3570c0; }
+.btn-outline {
+  background: var(--card);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.btn-outline:hover:not(:disabled) {
+  background: #f0f2f4;
+  color: var(--fg);
+  border-color: #b0b8c4;
+}
+.btn-delete {
+  background: none;
+  border: none;
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 1rem;
+  padding: 2px 8px;
+  border-radius: 4px;
+  transition: all .12s;
+}
+.btn-delete:hover {
+  background: rgba(212,61,61,.08);
+  color: var(--bad);
+}
+.btn-row {
+  display: flex;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.config-badge {
+  display: inline-block;
+  margin-top: 10px;
+  padding: 4px 14px;
+  border-radius: 20px;
+  font-size: .8rem;
+  font-weight: 500;
+}
+.config-badge.set {
+  background: rgba(29,138,79,.08);
+  color: var(--good);
+  border: 1px solid rgba(29,138,79,.15);
+}
+.config-badge.unset {
+  background: rgba(212,61,61,.06);
+  color: var(--bad);
+  border: 1px solid rgba(212,61,61,.12);
+}
+.hidden { display: none !important; }
+
+.table-wrap { overflow-x: auto; margin-top: 10px; }
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: .85rem;
+  font-family: var(--mono);
+}
+thead th {
+  text-align: left;
+  padding: 10px 14px;
+  font-weight: 600;
+  color: var(--muted);
+  border-bottom: 2px solid var(--border);
+  font-size: .78rem;
+  text-transform: uppercase;
+  letter-spacing: .03em;
+  white-space: nowrap;
+}
+tbody td {
+  padding: 9px 14px;
+  border-bottom: 1px solid rgba(220,224,230,.5);
+  white-space: nowrap;
+  font-size: .84rem;
+}
+tbody tr:nth-child(even) { background: rgba(244,246,248,.5); }
+tbody tr:hover { background: #f0f2f4; }
+tbody tr.outlier { background: rgba(184,134,11,.06) !important; }
+tbody tr td:last-child { text-align: center; width: 40px; }
+
+.badge {
+  display: inline-block;
+  background: var(--bg);
+  color: var(--muted);
+  padding: 1px 12px;
+  border-radius: 12px;
+  font-size: .78rem;
+  font-weight: 600;
+  margin-left: 8px;
+  vertical-align: middle;
+}
+
+.fit-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+  gap: 10px;
+  margin: 14px 0;
+}
+.fit-item {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 12px 16px;
+}
+.fit-item .label {
+  font-size: .7rem;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  margin-bottom: 4px;
+  font-weight: 500;
+}
+.fit-item .value {
+  font-family: var(--mono);
+  font-size: 1rem;
+  font-weight: 600;
+  color: var(--fg);
+}
+.fit-item .value.g { color: var(--good); font-size: 1.25rem; }
+
+.warning {
+  background: rgba(184,134,11,.07);
+  color: var(--warn);
+  padding: 8px 16px;
+  border-radius: 6px;
+  font-size: .85rem;
+  margin: 8px 0;
+  border: 1px solid rgba(184,134,11,.12);
+}
+.muted {
+  color: var(--muted);
+  font-size: .82rem;
+  margin: 8px 0;
+  line-height: 1.6;
+}
+
+.status-bar {
+  position: fixed;
+  bottom: 0; left: 0; right: 0;
+  padding: 10px 24px;
+  font-size: .85rem;
+  text-align: center;
+  font-weight: 500;
+  transition: all .2s;
+  z-index: 100;
+}
+.status-bar.ok {
+  background: rgba(29,138,79,.92);
+  color: #fff;
+  backdrop-filter: blur(6px);
+}
+.status-bar.err {
+  background: rgba(212,61,61,.92);
+  color: #fff;
+  backdrop-filter: blur(6px);
+}
+.status-bar.info {
+  background: var(--card);
+  color: var(--muted);
+  border-top: 1px solid var(--border);
+}
+
+@media (max-width: 640px) {
+  .container { padding: 20px 12px 56px; }
+  .card { padding: 18px 16px; }
+  .form-row { flex-direction: column; }
+  input[type="number"] { width: 100%; }
+  .fit-grid { grid-template-columns: 1fr; }
+}

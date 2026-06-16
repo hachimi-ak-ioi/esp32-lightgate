@@ -141,15 +141,18 @@ async fn mqtt_loop(
         // 订阅所有相关 topic
         let sub_topics = [
             format!("{prefix}/gate0/speed/state"),
-            format!("{prefix}/gate0/dt/state"),
             format!("{prefix}/gate1/speed/state"),
-            format!("{prefix}/gate1/dt/state"),
             format!("{prefix}/temp/state"),
             format!("{prefix}/rh/state"),
             format!("{prefix}/cal/state"),
         ];
         for t in &sub_topics {
-            match client.subscribe(t, QoS::AtMostOnce).await {
+            let qos = if t.contains("/speed/state") {
+                QoS::ExactlyOnce
+            } else {
+                QoS::AtMostOnce
+            };
+            match client.subscribe(t, qos).await {
                 Ok(_) => tracing::info!("subscribed: {t}"),
                 Err(e) => tracing::warn!("failed to subscribe {t}: {e}"),
             }
@@ -250,12 +253,12 @@ fn handle_publish(p: &Publish, event_tx: &broadcast::Sender<MqttEvent>) {
         } else {
             return;
         };
-        // 尝试解析组合格式 "speed,dt" (ESP32 firmware 合并 dt+speed)。
-        // 如未包含逗号则回退到仅 speed 的旧格式。
+        // 尝试解析组合格式 "speed,dt_us" (ESP32 firmware 合并 speed+dt)。
+        // dt_us 为原始 μs 整数，避免 f64 舍入。
         let (speed_ms, embedded_dt_us) = if let Some((speed_str, dt_str)) = payload.split_once(',') {
             let s = speed_str.trim().parse::<f64>().unwrap_or(0.0);
-            let d = dt_str.trim().parse::<f64>().unwrap_or(0.0);
-            (s, if d > 0.0 && d.is_finite() { (d * 1000.0 + 0.5) as u64 } else { 0 })
+            let d = dt_str.trim().parse::<u64>().unwrap_or(0);
+            (s, d)
         } else {
             (payload.parse::<f64>().unwrap_or(0.0), 0)
         };
@@ -263,21 +266,6 @@ fn handle_publish(p: &Publish, event_tx: &broadcast::Sender<MqttEvent>) {
             try_send(event_tx, MqttEvent::Speed { gate_id, speed_ms, dt_us: embedded_dt_us });
         } else {
             tracing::warn!("unparseable or zero speed on gate{gate_id}: '{payload}'");
-        }
-    } else if topic.ends_with("/dt/state") {
-        let gate_id = if topic.ends_with("gate0/dt/state") {
-            0
-        } else if topic.ends_with("gate1/dt/state") {
-            1
-        } else {
-            return;
-        };
-        match payload.parse::<f64>() {
-            Ok(dt_ms) if dt_ms.is_finite() && dt_ms >= 0.0 => {
-                let dt_us = (dt_ms * 1000.0 + 0.5) as u64;
-                try_send(event_tx, MqttEvent::Speed { gate_id, speed_ms: 0.0, dt_us });
-            }
-            _ => tracing::warn!("unparseable dt on gate{gate_id}: '{payload}'"),
         }
     } else if topic.ends_with("/temp/state") {
         match payload.parse::<f64>() {
@@ -668,7 +656,7 @@ mod tests {
         let mut rx = tx.subscribe();
         let p = make_publish(
             "homeassistant/sensor/lightgate-a3f1/gate0/speed/state",
-            "1.23,5.678",
+            "1.23,5678",
         );
         handle_publish(&p, &tx);
 
@@ -710,7 +698,7 @@ mod tests {
         let mut rx = tx.subscribe();
         let p = make_publish(
             "homeassistant/sensor/lightgate-a3f1/gate1/speed/state",
-            "3.14,10.0",
+            "3.14,10000",
         );
         handle_publish(&p, &tx);
 
@@ -735,47 +723,6 @@ mod tests {
         );
         handle_publish(&p, &tx);
         assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn handle_publish_dt_event() {
-        let (tx, _) = broadcast::channel(16);
-        let mut rx = tx.subscribe();
-        let p = make_publish(
-            "homeassistant/sensor/lightgate-a3f1/gate0/dt/state",
-            "12.345",
-        );
-        handle_publish(&p, &tx);
-
-        let event = rx.try_recv().expect("should have received an event");
-        match event {
-            MqttEvent::Speed { gate_id, speed_ms, dt_us } => {
-                assert_eq!(gate_id, 0);
-                assert!((speed_ms).abs() < 1e-9);
-                assert_eq!(dt_us, 12345);
-            }
-            _ => panic!("expected Speed"),
-        }
-    }
-
-    #[test]
-    fn handle_publish_dt_gate1() {
-        let (tx, _) = broadcast::channel(16);
-        let mut rx = tx.subscribe();
-        let p = make_publish(
-            "homeassistant/sensor/lightgate-a3f1/gate1/dt/state",
-            "5.000",
-        );
-        handle_publish(&p, &tx);
-
-        let event = rx.try_recv().expect("should have received an event");
-        match event {
-            MqttEvent::Speed { gate_id, dt_us, .. } => {
-                assert_eq!(gate_id, 1);
-                assert_eq!(dt_us, 5000);
-            }
-            _ => panic!("expected Speed"),
-        }
     }
 
     #[test]

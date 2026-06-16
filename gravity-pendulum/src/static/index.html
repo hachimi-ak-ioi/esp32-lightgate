@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>单摆测重力加速度 g — Δt 法</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<main class="container">
+  <header>
+    <h1>单摆测重力加速度 g</h1>
+    <p class="subtitle">中间时间 Δt 直接计算法</p>
+  </header>
+
+  <section class="card">
+    <h2>单摆几何参数</h2>
+    <p class="help"><b>L</b>：球心到原支点距离。<b>l</b>：光电门（第二支点）到原支点距离。须满足 L &gt; l。右侧有效摆长 ℓ = L − l。</p>
+    <form id="config-form" class="form-row">
+      <div class="field">
+        <label for="lm">球心距支点 L (m)</label>
+        <input type="number" id="lm" step="any" min="0.001" placeholder="例: 0.800" required>
+      </div>
+      <div class="field">
+        <label for="l">光电门距支点 l (m)</label>
+        <input type="number" id="l" step="any" min="0.001" placeholder="例: 0.500" required>
+      </div>
+      <button type="submit" class="btn btn-primary">应用配置</button>
+    </form>
+    <div id="config-status" class="config-badge hidden">未配置</div>
+  </section>
+
+  <section class="card">
+    <h2>添加数据点</h2>
+    <p class="help">释放摆球，光电门记录两次遮挡之间的时间间隔 Δt。建议在 5°~60° 范围内采集 <b>5~10 个</b>不同角度。</p>
+    <form id="add-form" class="form-row">
+      <div class="field">
+        <label for="theta">释放角 θ₀ (度)</label>
+        <input type="number" id="theta" step="any" min="0.01" max="180" placeholder="例: 15.0" required>
+      </div>
+      <div class="field">
+        <label for="dt">中间时间 Δt (s)</label>
+        <input type="number" id="dt" step="any" min="0.001" placeholder="例: 0.556" required>
+      </div>
+      <button type="submit" class="btn btn-primary">添加</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>数据点列表 <span id="point-count" class="badge">0</span></h2>
+    <div class="table-wrap">
+      <table id="data-table">
+        <thead><tr><th>#</th><th>θ₀ (deg)</th><th>Δt (s)</th><th>θ₁ (deg)</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <div class="btn-row">
+      <button id="btn-fit" class="btn btn-primary" disabled>计算 g</button>
+      <button id="btn-reset" class="btn btn-outline">清除数据点</button>
+    </div>
+  </section>
+
+  <section id="fit-section" class="card hidden">
+    <h2>计算结果</h2>
+    <p class="help">每个点独立计算 g = 4ℓ·K²(k²)/Δt²，汇总取均值。K(k²) 是第一类完全椭圆积分（AGM 法计算，精度达 f64 极限）。</p>
+    <div id="fit-summary" class="fit-grid"></div>
+  </section>
+
+  <div id="status-bar" class="status-bar"></div>
+</main>
+<script src="/static/app.js"></script>
+</body>
+</html>

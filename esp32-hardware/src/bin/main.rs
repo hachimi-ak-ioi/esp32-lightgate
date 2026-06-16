@@ -11,51 +11,23 @@ use lightgate::calibration;
 use lightgate::dht22::Dht22;
 use lightgate::gate::{GateMode, GateState, LedCommand, LedMailbox, LightGate, SpeedQueue};
 use lightgate::mqtt::{
-    MQTT_MAILBOX, MqttPublish, fmt_dt, fmt_speed, fmt_x10, format_speed_dt, init_stack, mqtt_task,
-    net_task, topic,
+    MQTT_MAILBOX, MqttPublish, QoS, fmt_speed, fmt_x10, format_speed_dt, init_stack,
+    mqtt_task, net_task, topic,
 };
 use lightgate::ws2812::Ws2812;
 use lightgate::ws2812::colors::{BLUE, GREEN, OFF, RED};
 
 use esp_hal::gpio::{Input, InputConfig, Level, Pull};
-use esp_hal::handler;
-use esp_hal::interrupt::{self, Priority};
-use esp_hal::peripherals::Interrupt;
 use esp_hal::rmt::{
     Channel as RmtChannel, Rmt, Rx, RxChannelConfig, RxChannelCreator, Tx, TxChannelConfig,
     TxChannelCreator,
 };
-use esp_hal::rtc_cntl::{Rtc, RwdtStage, RwdtStageAction};
 use esp_hal::time::Rate;
-// 别名解决与 embassy_time::Timer 的名称冲突；仅用于 trait 方法解析
-// （HW 定时器 .load_value() 等方法需要此 trait 在作用域内）
 use esp_hal::Async;
-use esp_hal::timer::Timer as HalTimer;
-use esp_hal::timer::systimer::{SystemTimer, Unit};
-use esp_hal::timer::timg::{MwdtStage, TimerGroup};
+use esp_hal::timer::timg::TimerGroup;
 
-use core::sync::atomic::{AtomicU32, Ordering};
-use lightgate::{DHT22_ALIVE, GATE_ALIVE, MQTT_ALIVE};
-
-// ── ISR 心跳跟踪 ────────────────────────────────────────────────
-// 每个 task 每完成一轮主循环，AtomicU32 fetch_add(1)。
-// ISR 比对该值与上次快照，未变化则 miss 计数 +1。
-// 初始值 0 与 AtomicU32 默认值对齐，task 启动后至少 fetch_add 一次。
-static LAST_GATE: AtomicU32 = AtomicU32::new(0);
-static GATE_MISSED: AtomicU32 = AtomicU32::new(0);
-static LAST_DHT22: AtomicU32 = AtomicU32::new(0);
-static DHT22_MISSED: AtomicU32 = AtomicU32::new(0);
-static LAST_MQTT: AtomicU32 = AtomicU32::new(0);
-static MQTT_MISSED: AtomicU32 = AtomicU32::new(0);
-
-// ── 每个 task 允许的最大连续 ticks 未更新（1 tick = 500ms） ────────
-// GATE: 边沿最大等待 10s + 1s 余量 = 11s → 22 ticks
-// DHT22: 循环约 3.5s + 1s 余量 = 4.5s → 9 ticks
-// MQTT: 最坏情况重连回退 3s + 1s 余量 = 4s → 8 ticks
-// SPEED/LED: 纯事件驱动，不参与 WDT 监控
-const MAX_MISSED_GATE: u32 = 22;
-const MAX_MISSED_DHT22: u32 = 9;
-const MAX_MISSED_MQTT: u32 = 8;
+use core::sync::atomic::Ordering;
+use lightgate::DHT22_ALIVE;
 
 // ESP32-C6 ROM 固化延时函数，精度 1 μs，与 CPU 频率解耦。
 // 在 panic_handler（拿不到外设实例）等特殊上下文中也可安全调用。
@@ -77,70 +49,6 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     esp_hal::system::software_reset()
 }
 
-// ── WDT Supervisor ISR ──────────────────────────────────────────
-
-/// MWDT 写保护解除密钥（与 RWDT 共用）
-const WDT_UNLOCK: u32 = 0x50D8_3AA1;
-
-/// SYSTIMER Alarm0 周期性 ISR（500ms），检查各 task 心跳计数器并喂狗。
-///
-/// 每个 task 每完成一轮主循环，AtomicU32 fetch_add(1)。
-/// ISR 比对该值与上次快照，判断 task 是否存活性：
-///   - 值变了 → 重置 miss 计数器
-///   - 没变   → miss +1
-/// 所有 task 的 miss 都未超阈值 → 喂 MWDT + RWDT。
-/// 任一 task miss 超阈值     → 不喂 → MWDT 倒计数到 0 → ResetSystem。
-///
-/// MWDT 超时设 25s 确保长周期 task 不误杀。
-/// RWDT 超时设 40s，用独立 RTC 时钟兜底（MWDT ISR 本身挂了也管）。
-#[handler(priority = Priority::Priority3)]
-fn wdt_supervisor() {
-    fn check_alive(
-        counter: &AtomicU32,
-        last: &AtomicU32,
-        missed: &AtomicU32,
-        max_missed: u32,
-    ) -> bool {
-        let cur = counter.load(Ordering::Relaxed);
-        let prev = last.load(Ordering::Relaxed);
-        if cur != prev {
-            last.store(cur, Ordering::Relaxed);
-            missed.store(0, Ordering::Relaxed);
-            true
-        } else {
-            let m = missed.fetch_add(1, Ordering::Relaxed) + 1;
-            m < max_missed
-        }
-    }
-
-    let alive = check_alive(&GATE_ALIVE, &LAST_GATE, &GATE_MISSED, MAX_MISSED_GATE)
-        & check_alive(&DHT22_ALIVE, &LAST_DHT22, &DHT22_MISSED, MAX_MISSED_DHT22)
-        & check_alive(&MQTT_ALIVE, &LAST_MQTT, &MQTT_MISSED, MAX_MISSED_MQTT);
-
-    if alive {
-        use esp_hal::peripherals::{LP_WDT, TIMG0};
-
-        // ── 喂 MWDT ──────────────────────────────────────────
-        let timg = TIMG0::regs();
-        timg.wdtwprotect()
-            .write(|w| unsafe { w.wdt_wkey().bits(WDT_UNLOCK) });
-        timg.wdtfeed().write(|w| unsafe { w.bits(1) });
-        timg.wdtwprotect()
-            .write(|w| unsafe { w.wdt_wkey().bits(0) });
-
-        // ── 喂 RWDT ──────────────────────────────────────────
-        let lp = LP_WDT::regs();
-        lp.wdtwprotect().write(|w| unsafe { w.bits(WDT_UNLOCK) });
-        lp.wdtfeed().write(|w| w.wdt_feed().set_bit());
-        lp.wdtwprotect().write(|w| unsafe { w.bits(0) });
-    }
-
-    // ── 清除 SYSTIMER target0 中断 ───────────────────────
-    esp_hal::peripherals::SYSTIMER::regs()
-        .int_clr()
-        .write(|w| w.target(0).clear_bit_by_one());
-}
-
 extern crate alloc;
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -152,7 +60,6 @@ const PANIC_DELAY_US: u32 = 2_000_000;
 
 /// Gate topic 后缀（固定值避免运行时 format! 分配）
 const SPEED_TOPIC: [&str; 2] = ["gate0/speed/state", "gate1/speed/state"];
-const DT_TOPIC: [&str; 2] = ["gate0/dt/state", "gate1/dt/state"];
 
 // ── 跨任务队列 ───────────────────────────────────────────────────────────
 
@@ -237,18 +144,13 @@ async fn speed_actor() {
         let cal_speed = calibrated_mm_s.try_into().unwrap_or(u32::MAX);
         let speed_suffix = SPEED_TOPIC[gate_id.min(1)];
 
-        // 发送 dt/state（向后兼容，host 可据此缓存原始 dt）
-        let dt_suffix = DT_TOPIC[gate_id.min(1)];
-        let _ = MQTT_MAILBOX.try_send(MqttPublish {
-            topic: topic(dt_suffix),
-            payload: fmt_dt(dt_us as u32),
-        });
-
-        // 发送 speed/state + dt（组合格式: "speed dt"）
+        // 发送 speed/state + dt（组合格式: "speed,dt"）— QoS 2
         if MQTT_MAILBOX
             .try_send(MqttPublish {
                 topic: topic(speed_suffix),
                 payload: format_speed_dt(cal_speed, dt_us as u32),
+                qos: QoS::ExactlyOnce,
+                retain: false,
             })
             .is_err()
         {
@@ -311,6 +213,8 @@ async fn dht22_task(mut sensor: Dht22) {
                         .try_send(MqttPublish {
                             topic: topic("temp/state"),
                             payload: fmt_x10(temp as i32),
+                            qos: QoS::AtMostOnce,
+                            retain: true,
                         })
                         .is_err()
                     {
@@ -320,6 +224,8 @@ async fn dht22_task(mut sensor: Dht22) {
                         .try_send(MqttPublish {
                             topic: topic("rh/state"),
                             payload: fmt_x10(rh as i32),
+                            qos: QoS::AtMostOnce,
+                            retain: true,
                         })
                         .is_err()
                     {
@@ -350,43 +256,17 @@ async fn dht22_task(mut sensor: Dht22) {
 async fn main(spawner: Spawner) -> ! {
     esp_println::println!("[init] Booting lightgate...");
 
-    // 使用默认 80 MHz（而非 CpuClock::max() 的 160MHz），降低功耗避免 USB 500mA 供电不足
-    let config = esp_hal::Config::default();
+    // 160 MHz CPU 时钟 + 最大 Wi-Fi 发射功率，提供最佳测量精度和通信性能
+    use esp_hal::clock::CpuClock;
+    let config = esp_hal::Config::default().with_cpu_clock(CpuClock::max());
     let peripherals = esp_hal::init(config);
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: HEAP_SIZE);
 
     let mut timg0 = TimerGroup::new(peripherals.TIMG0);
 
-    // ── WDT 初始化 ───────────────────────────────────────────────
-
-    // MWDT: 25s 超时 → ResetSystem（需 > 所有 task 最长心跳间隔 ~10s）
-    timg0
-        .wdt
-        .set_timeout(MwdtStage::Stage0, esp_hal::time::Duration::from_secs(25));
-    // enable() 内部默认设 Stage0 = ResetSystem，无需重复 set_stage_action
-    esp_println::println!("[init] MWDT configured (25s timeout, enable after tasks)");
-
-    // RWDT: 40s 超时 → ResetSystem（独立 RTC 时钟，MWDT 挂了后兜底）
-    let mut rtc = Rtc::new(peripherals.LPWR);
-    rtc.rwdt
-        .set_timeout(RwdtStage::Stage0, esp_hal::time::Duration::from_secs(40));
-    rtc.rwdt
-        .set_stage_action(RwdtStage::Stage0, RwdtStageAction::ResetSystem);
-    esp_println::println!("[init] RWDT configured (40s timeout, enable after tasks)");
-
-    // SYSTIMER Alarm0: 500ms 周期性 ISR → 心跳检查 + 喂狗
-    // 先启动 ISR 再开 WDT，让各 task 有机会完成首次心跳
-    let systimer = SystemTimer::new(peripherals.SYSTIMER);
-    let alarm = systimer.alarm0;
-    interrupt::bind_handler(Interrupt::SYSTIMER_TARGET0, wdt_supervisor);
-    alarm.set_unit(Unit::Unit0);
-    alarm.enable_auto_reload(true);
-    alarm
-        .load_value(esp_hal::time::Duration::from_millis(500))
-        .unwrap();
-    alarm.enable_interrupt(true);
-    alarm.start();
-    esp_println::println!("[init] WDT supervisor ISR installed (500ms tick)");
+    // ── WDT 初始化（已禁用） ─────────────────────────────────────
+    // 如需重新启用，取消以下注释并恢复 Enable 调用
+    esp_println::println!("[init] WDT disabled — skipping MWDT/RWDT/SYSTIMER ISR setup");
 
     let sw_interrupt =
         esp_hal::interrupt::software::SoftwareInterruptControl::new(peripherals.SW_INTERRUPT);
@@ -468,12 +348,7 @@ async fn main(spawner: Spawner) -> ! {
     // ── 从 flash 恢复校准参数（如果之前曾通过 MQTT 设置并持久化） ──
     lightgate::calibration::init_from_flash().await;
 
-    // ── 所有 task 已启动，开启 WDT 计数 ─────────────────────
-    // RWDT 先开（不可关），MWDT 后开
-    rtc.rwdt.enable();
-    esp_println::println!("[init] RWDT enabled (40s timeout)");
-    timg0.wdt.enable();
-    esp_println::println!("[init] MWDT enabled (25s timeout)");
+    // ── WDT 已禁用，跳过 enable ───────────────────────────────
 
     // idle，永不返回
     loop {

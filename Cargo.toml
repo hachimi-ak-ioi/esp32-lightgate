@@ -4,4 +4,5 @@ members = [
     "esp32-hardware",
     "host",
     "protocol",
+    "gravity-pendulum",
 ]
